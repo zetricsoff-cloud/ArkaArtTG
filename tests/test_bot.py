@@ -9,11 +9,13 @@ from bot import (
     Config,
     MAX_POSTS_PER_RUN,
     _booru_item,
+    _caption,
     _choose_item,
     _choose_items,
     _feed_item,
     _is_repost_permitted,
     _item,
+    _parse_safebooru_posts,
     _pinterest_items,
     _published_timestamp,
     _reddit_item,
@@ -99,7 +101,30 @@ class SourceItemTests(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item.creator, "artist_one")
         self.assertIsNone(_booru_item(explicit))
-        self.assertIsNone(_booru_item(unknown_artist))
+        unknown_item = _booru_item(unknown_artist)
+        self.assertIsNotNone(unknown_item)
+        self.assertEqual(unknown_item.creator, "")
+
+    def test_safebooru_dapi_xml_is_parsed_into_post_attributes(self):
+        body = (
+            b'<?xml version="1.0"?><posts count="1"><post id="42" rating="s" '
+            b'tags="arknights artist:artist_one" '
+            b'file_url="https://example.com/art.jpg" '
+            b'created_at="Mon Dec 07 10:30:33 +0100 2026"/></posts>'
+        )
+
+        posts = _parse_safebooru_posts(body)
+        item = _booru_item(posts[0])
+
+        self.assertEqual(posts[0]["id"], "42")
+        self.assertIsNotNone(item)
+        self.assertEqual(item.published, 1796635833.0)
+
+    def test_safebooru_dapi_reports_empty_and_api_error_responses(self):
+        with self.assertRaisesRegex(ValueError, "empty response"):
+            _parse_safebooru_posts(b"")
+        with self.assertRaisesRegex(ValueError, "search down"):
+            _parse_safebooru_posts(b"<error>search down</error>")
 
     def test_reddit_skips_nsfw_posts(self):
         post = {
@@ -176,6 +201,22 @@ class SourceItemTests(unittest.TestCase):
             }
         )
         self.assertTrue(_is_repost_permitted(item, permitted_config))
+
+    def test_source_wide_permission_allows_missing_artist_but_artist_allowlist_does_not(self):
+        item = _item(
+            "safebooru", "post1", "Arknights art", "https://example.com/art.jpg",
+            "https://example.com/post1", "",
+        )
+        self.assertIsNotNone(item)
+        self.assertFalse(_is_repost_permitted(item, self.make_config(frozenset({"safebooru:artist"}))))
+        source_allowed = Config(
+            **{
+                **self.make_config(frozenset()).__dict__,
+                "repost_allowed_sources": frozenset({"safebooru"}),
+            }
+        )
+        self.assertTrue(_is_repost_permitted(item, source_allowed))
+        self.assertNotIn("Artist:", _caption(item))
 
     def test_config_parses_source_wide_repost_permission(self):
         environ = {

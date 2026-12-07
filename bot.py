@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import hashlib
+import json
 import logging
 import os
 import random
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 import feedparser
 import httpx
@@ -166,7 +168,7 @@ def _item(
         return None
     if nsfw or NSFW_TERMS.search(f"{title} {searchable_text}"):
         return None
-    if not creator or not _is_http_url(image_url) or not _is_http_url(source_url):
+    if not _is_http_url(image_url) or not _is_http_url(source_url):
         return None
 
     unique_id = item_id.strip() or source_url
@@ -187,17 +189,19 @@ def _published_timestamp(value: Any) -> float:
         try:
             published = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         except ValueError:
-            return 0.0
+            try:
+                published = datetime.strptime(str(value), "%a %b %d %H:%M:%S %z %Y")
+            except ValueError:
+                return 0.0
         if published.tzinfo is None:
             published = published.replace(tzinfo=timezone.utc)
         return published.timestamp()
 
 
 def _is_repost_permitted(item: FeedItem, config: Config) -> bool:
-    return (
-        item.source.casefold() in config.repost_allowed_sources
-        or f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
-    )
+    if item.source.casefold() in config.repost_allowed_sources:
+        return True
+    return bool(item.creator) and f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
 
 
 def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
@@ -257,7 +261,7 @@ def _booru_item(post: dict[str, Any]) -> FeedItem | None:
         return None
     tags = str(post.get("tags", ""))
     artist_tag = next((tag for tag in tags.split() if tag.casefold().startswith("artist:")), "")
-    creator = artist_tag.removeprefix("artist:")
+    creator = artist_tag[len("artist:"):] if artist_tag else ""
     image_url = str(post.get("file_url", ""))
     if not image_url and post.get("base_url") and post.get("image"):
         image_url = (
@@ -275,6 +279,29 @@ def _booru_item(post: dict[str, Any]) -> FeedItem | None:
         searchable_text=tags,
         published=_published_timestamp(post.get("created_at")),
     )
+
+
+def _parse_safebooru_posts(content: bytes) -> list[dict[str, Any]]:
+    body = content.decode("utf-8-sig").strip()
+    if not body:
+        raise ValueError("Safebooru returned an empty response")
+
+    if body.startswith("["):
+        posts = json.loads(body)
+        if not isinstance(posts, list):
+            raise ValueError("Safebooru JSON response is not a post list")
+        return [post for post in posts if isinstance(post, dict)]
+
+    try:
+        root = ElementTree.fromstring(body)
+    except ElementTree.ParseError as error:
+        raise ValueError("Safebooru returned neither valid JSON nor XML") from error
+
+    if root.tag == "error":
+        raise ValueError(f"Safebooru API error: {root.text or 'unspecified error'}")
+    if root.tag != "posts":
+        raise ValueError(f"Unexpected Safebooru XML root: {root.tag}")
+    return [post.attrib for post in root.findall("post")]
 
 
 def _reddit_item(post: dict[str, Any]) -> FeedItem | None:
@@ -386,13 +413,11 @@ async def _fetch_feed(client: httpx.AsyncClient, feed_url: str) -> list[FeedItem
 async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
     response = await client.get(
         "https://safebooru.org/index.php",
-        params={"page": "dapi", "s": "post", "q": "index", "json": "1",
-                "limit": "100", "tags": "arknights rating:s order:date"},
+        params={"page": "dapi", "s": "post", "q": "index",
+                "limit": "1000", "tags": "arknights rating:safe sort:id:desc"},
     )
     response.raise_for_status()
-    posts = response.json()
-    if not isinstance(posts, list):
-        raise ValueError("Safebooru returned an unexpected response")
+    posts = _parse_safebooru_posts(response.content)
     return [item for post in posts if isinstance(post, dict) and (item := _booru_item(post))]
 
 
@@ -505,7 +530,8 @@ def _record_sent(database_path: Path, key: str) -> None:
 
 
 def _caption(item: FeedItem) -> str:
-    caption = f"{item.title}\nArtist: {item.creator}\nSource: {item.source_url}"
+    attribution = f"\nArtist: {item.creator}" if item.creator else ""
+    caption = f"{item.title}{attribution}\nSource: {item.source_url}"
     return caption[:1024]
 
 

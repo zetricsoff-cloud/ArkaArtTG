@@ -7,8 +7,9 @@ eligible items. Posts are spaced two seconds apart and tracked in SQLite.
 
 ## Supported sources
 
-- **Safebooru** — public DAPI; only posts rated `safe` with an artist tag are
-  considered.
+- **Safebooru** — public DAPI; only posts rated `safe` are considered. Artist
+  attribution is included when the post provides an artist tag. Its XML DAPI
+  response is parsed directly, and results are sorted by newest post ID.
 - **Reddit** — official Data API using OAuth app credentials; search is limited
   to the configured subreddits.
 - **Pinterest** — official API v5 pin search; requires an access token with
