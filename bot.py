@@ -23,7 +23,10 @@ from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
 POST_INTERVAL_SECONDS = 60 * 60
-MAX_POSTS_PER_RUN = 10
+YANDERE_POLL_INTERVAL_SECONDS = 10 * 60
+YANDERE_LOOKBACK_DAYS = 30
+YANDERE_PAGE_SIZE = 100
+MAX_MEDIA_GROUP_SIZE = 10
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 BLOCKED_CONTENT_TERMS = re.compile(
     r"\b(?:nsfw|explicit|hentai|porn|nude|nudity|naked|topless|bottomless|"
@@ -317,7 +320,7 @@ def _parse_safebooru_posts(content: bytes) -> list[dict[str, Any]]:
 
 
 def _yandere_item(post: dict[str, Any]) -> FeedItem | None:
-    if str(post.get("rating", "")).casefold() != "s":
+    if str(post.get("rating", "")).casefold() not in {"s", "q"}:
         return None
 
     tags = str(post.get("tags", ""))
@@ -460,16 +463,55 @@ async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
     return [item for post in posts if isinstance(post, dict) and (item := _booru_item(post))]
 
 
-async def _fetch_yandere(client: httpx.AsyncClient) -> list[FeedItem]:
-    response = await client.get(
-        "https://yande.re/post.json",
-        params={"tags": "arknights rating:s", "limit": "100"},
-    )
-    response.raise_for_status()
-    posts = response.json()
-    if not isinstance(posts, list):
-        raise ValueError("Yande.re returned an unexpected response")
-    return [item for post in posts if isinstance(post, dict) and (item := _yandere_item(post))]
+async def _fetch_yandere_last_30_days(
+    client: httpx.AsyncClient,
+    now: datetime | None = None,
+) -> list[FeedItem]:
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now_timestamp = now.timestamp()
+    cutoff = now_timestamp - YANDERE_LOOKBACK_DAYS * 24 * 60 * 60
+    items = []
+
+    page = 1
+    while True:
+        response = await client.get(
+            "https://yande.re/post.json",
+            params={
+                "tags": "arknights",
+                "limit": YANDERE_PAGE_SIZE,
+                "page": page,
+            },
+        )
+        response.raise_for_status()
+        posts = response.json()
+        if not isinstance(posts, list):
+            raise ValueError("Yande.re returned an unexpected response")
+        if not posts:
+            break
+
+        page_timestamps = []
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            timestamp = _published_timestamp(post.get("created_at"))
+            if timestamp:
+                page_timestamps.append(timestamp)
+            if cutoff <= timestamp <= now_timestamp:
+                item = _yandere_item(post)
+                if item is not None:
+                    items.append(item)
+
+        if len(posts) < YANDERE_PAGE_SIZE:
+            break
+        if not page_timestamps:
+            raise ValueError("Yande.re posts are missing creation timestamps")
+        if min(page_timestamps) < cutoff:
+            break
+        page += 1
+
+    return items
 
 
 async def _fetch_reddit(client: httpx.AsyncClient, config: Config) -> list[FeedItem]:
@@ -546,8 +588,6 @@ async def _collect_candidates(config: Config) -> dict[str, list[FeedItem]]:
             tasks["feed"] = _fetch_feed(client, config.feed_url)
         if config.safebooru_enabled:
             tasks["safebooru"] = _fetch_safebooru(client)
-        if config.yandere_enabled:
-            tasks["yandere"] = _fetch_yandere(client)
         if config.reddit_subreddits:
             tasks["reddit"] = _fetch_reddit(client, config)
         if config.pinterest_access_token:
@@ -643,7 +683,6 @@ def _choose_item(
 def _choose_items(
     candidates: dict[str, list[FeedItem]],
     sent: set[str],
-    limit: int = MAX_POSTS_PER_RUN,
     newest_first: bool = False,
 ) -> list[FeedItem]:
     if newest_first:
@@ -653,11 +692,11 @@ def _choose_items(
             for item in items
             if item.key not in sent
         ]
-        return sorted(unsent_items, key=lambda item: item.published, reverse=True)[:limit]
+        return sorted(unsent_items, key=lambda item: item.published, reverse=True)
 
     selected = []
     selected_keys = set(sent)
-    while len(selected) < limit:
+    while True:
         item = _choose_item(candidates, selected_keys)
         if item is None:
             break
@@ -675,58 +714,105 @@ async def _post_art_batch(application: Application, *, newest_first: bool = Fals
         logger.info("No new permitted, safe Arknights art found in enabled sources")
         return
 
+    await _publish_items(application, items)
+
+
+async def _publish_items(application: Application, items: list[FeedItem]) -> None:
+    config: Config = application.bot_data["config"]
     async with httpx.AsyncClient(
         timeout=25,
         headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
         follow_redirects=True,
     ) as image_client:
-        uploaded_items = []
-        for item in items:
+        for offset in range(0, len(items), MAX_MEDIA_GROUP_SIZE):
+            batch = items[offset:offset + MAX_MEDIA_GROUP_SIZE]
+            uploaded_items = []
+            for item in batch:
+                try:
+                    photo = await _download_photo(image_client, item.image_url)
+                except (httpx.HTTPError, ValueError) as error:
+                    logger.warning(
+                        "Could not download item from %s (%s); skipping: %s",
+                        item.source,
+                        item.key,
+                        error,
+                    )
+                    continue
+                uploaded_items.append((item, photo))
+
+            if not uploaded_items:
+                continue
+
             try:
-                photo = await _download_photo(image_client, item.image_url)
-            except (httpx.HTTPError, ValueError) as error:
+                if len(uploaded_items) == 1:
+                    item, photo = uploaded_items[0]
+                    await application.bot.send_photo(
+                        chat_id=config.channel,
+                        photo=photo,
+                        caption=_caption(item),
+                    )
+                else:
+                    media = [
+                        InputMediaPhoto(media=photo, caption=_caption(item))
+                        for item, photo in uploaded_items
+                    ]
+                    await application.bot.send_media_group(
+                        chat_id=config.channel,
+                        media=media,
+                    )
+            except TelegramError as error:
                 logger.warning(
-                    "Could not download item from %s (%s); skipping: %s",
-                    item.source,
-                    item.key,
+                    "Could not publish art album; these items will be retried next run: %s",
                     error,
                 )
                 continue
-            uploaded_items.append((item, photo))
 
-        if not uploaded_items:
-            return
+            item_keys = [item.key for item, _ in uploaded_items]
+            await asyncio.to_thread(_record_sent_batch, config.database_path, item_keys)
+            for item, _ in uploaded_items:
+                logger.info("Published an item from %s (%s)", item.source, item.key)
 
-        try:
-            if len(uploaded_items) == 1:
-                item, photo = uploaded_items[0]
-                await application.bot.send_photo(
-                    chat_id=config.channel,
-                    photo=photo,
-                    caption=_caption(item),
-                )
-            else:
-                media = [
-                    InputMediaPhoto(media=photo, caption=_caption(item))
-                    for item, photo in uploaded_items
-                ]
-                await application.bot.send_media_group(
-                    chat_id=config.channel,
-                    media=media,
-                )
-        except TelegramError as error:
-            logger.warning("Could not publish art batch to Telegram; will retry next run: %s", error)
-            return
 
-        item_keys = [item.key for item, _ in uploaded_items]
-        await asyncio.to_thread(_record_sent_batch, config.database_path, item_keys)
-        for item, _ in uploaded_items:
-            sent.add(item.key)
-            logger.info("Published an item from %s (%s)", item.source, item.key)
+async def _post_yandere_month(application: Application) -> None:
+    config: Config = application.bot_data["config"]
+    if not config.yandere_enabled:
+        return
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=25,
+            headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
+            follow_redirects=True,
+        ) as client:
+            candidates = await _fetch_yandere_last_30_days(client)
+    except (httpx.HTTPError, ValueError) as error:
+        logger.error("Could not fetch Yande.re posts from the last 30 days: %s", error)
+        return
+
+    candidates = [
+        item for item in candidates
+        if _is_repost_permitted(item, config)
+    ]
+    sent = await asyncio.to_thread(_load_sent_keys, config.database_path)
+    new_items = _choose_items(
+        {"yandere": candidates},
+        sent,
+        newest_first=True,
+    )
+    if not new_items:
+        logger.info("No new permitted Yande.re art from the last 30 days")
+        return
+
+    logger.info("Publishing %s new Yande.re posts from the last 30 days", len(new_items))
+    await _publish_items(application, new_items)
 
 
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
     await _post_art_batch(context.application, newest_first=True)
+
+
+async def post_yandere_art(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _post_yandere_month(context.application)
 
 
 async def post_on_startup(application: Application) -> None:
@@ -736,6 +822,14 @@ async def post_on_startup(application: Application) -> None:
         first=POST_INTERVAL_SECONDS,
         name="hourly-art-post",
     )
+    if application.bot_data["config"].yandere_enabled:
+        application.job_queue.run_repeating(
+            post_yandere_art,
+            interval=YANDERE_POLL_INTERVAL_SECONDS,
+            first=0,
+            job_kwargs={"max_instances": 1, "coalesce": True},
+            name="yandere-art-every-10-minutes",
+        )
     logger.info("Posting latest available art immediately")
     try:
         await _post_art_batch(application, newest_first=True)

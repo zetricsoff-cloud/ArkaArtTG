@@ -1,10 +1,11 @@
 # ArkaArtTG
 
-Telegram bot that checks configured art sources immediately at startup and
-then once per hour. On startup it publishes up to 10 of the newest available
-Arknights images. Every hourly run also prioritizes the newest unsent items
-available from configured sources. Multiple images from a run are sent
-together as one Telegram album, and sent items are tracked in SQLite.
+Telegram bot that checks configured art sources immediately at startup.
+Safebooru and other configured sources are checked hourly. Yande.re is checked
+immediately and then every 10 minutes; each check looks through all pages for
+Arknights posts from the rolling last 30 days and sends every new, unsent match.
+Every new, unsent match from each source is sent; media groups contain at most
+10 images each. Sent items are tracked in SQLite.
 
 ## Supported sources
 
@@ -12,8 +13,10 @@ together as one Telegram album, and sent items are tracked in SQLite.
   swimwear is allowed, and `explicit` plus tags indicating nudity are filtered
   out. Artist attribution is included when the post provides an artist tag.
   Its XML DAPI response is parsed directly, and results are sorted by newest post ID.
-- **Yande.re** — public JSON API; only safe-rated Arknights posts are considered.
-  Some entries link to an original Pixiv page, but this is not direct Pixiv search.
+- **Yande.re** — public JSON API; `safe` and `questionable` Arknights posts from
+  the last 30 days are paginated and checked every 10 minutes. Explicit ratings
+  and posts marked for nudity are filtered out. Some entries link to Pixiv, but
+  this is not direct Pixiv search.
 - **Reddit** — official Data API using OAuth app credentials; search is limited
   to the configured subreddits.
 - **Pinterest** — official API v5 pin search; requires an access token with
@@ -66,8 +69,7 @@ Telegram's per-photo size limit where possible.
 
 3. Copy `.env.example` to `.env` for reference. The application reads
    environment variables directly and does not load `.env` automatically.
-   Export the Telegram values. Safebooru and Yande.re are enabled by default,
-   so no extra source variable is needed for startup:
+   Export the Telegram values. Safebooru and Yande.re are enabled by default.
 
    ```sh
    export TELEGRAM_BOT_TOKEN="..."

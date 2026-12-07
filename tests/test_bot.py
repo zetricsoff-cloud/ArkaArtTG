@@ -4,19 +4,23 @@ import os
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
+from datetime import datetime, timezone
 from telegram import InputFile
 from unittest.mock import AsyncMock, Mock, patch
 
 from bot import (
     Config,
     MAX_IMAGE_BYTES,
-    MAX_POSTS_PER_RUN,
+    MAX_MEDIA_GROUP_SIZE,
+    YANDERE_LOOKBACK_DAYS,
+    YANDERE_POLL_INTERVAL_SECONDS,
     _booru_item,
     _caption,
     _choose_item,
     _choose_items,
     _download_photo,
     _feed_item,
+    _fetch_yandere_last_30_days,
     _is_repost_permitted,
     _item,
     _parse_safebooru_posts,
@@ -26,12 +30,14 @@ from bot import (
     _yandere_item,
     _x_items,
     _post_art_batch,
+    _post_yandere_month,
+    post_yandere_art,
     post_next_art,
     post_on_startup,
 )
 
 
-class SourceItemTests(unittest.TestCase):
+class SourceItemTests(unittest.IsolatedAsyncioTestCase):
     def parse_entry(self, item: str):
         return feedparser.parse(
             f"""<?xml version="1.0"?>
@@ -142,7 +148,7 @@ class SourceItemTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "search down"):
             _parse_safebooru_posts(b"<error>search down</error>")
 
-    def test_yandere_item_uses_pixiv_original_link_and_safe_rating(self):
+    def test_yandere_item_allows_safe_and_questionable_but_not_explicit_or_nudity(self):
         post = {
             "id": 123,
             "rating": "s",
@@ -159,7 +165,54 @@ class SourceItemTests(unittest.TestCase):
         self.assertEqual(item.image_url, "https://files.yande.re/image.jpg")
         self.assertEqual(item.source_url, post["source"])
         self.assertEqual(item.creator, "artist_one")
-        self.assertIsNone(_yandere_item({**post, "rating": "q"}))
+        self.assertIsNotNone(_yandere_item({**post, "rating": "q"}))
+        self.assertIsNone(_yandere_item({**post, "rating": "e"}))
+        self.assertIsNone(
+            _yandere_item({**post, "rating": "q", "tags": "arknights nude artist:artist_one"})
+        )
+
+    async def test_yandere_fetch_paginates_until_older_than_30_days(self):
+        now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        now_timestamp = now.timestamp()
+        within_month_old = now_timestamp - (YANDERE_LOOKBACK_DAYS - 1) * 86400
+        outside_month = now_timestamp - (YANDERE_LOOKBACK_DAYS + 1) * 86400
+
+        def post(post_id, created_at):
+            return {
+                "id": post_id,
+                "rating": "s",
+                "tags": "arknights artist:artist_one",
+                "jpeg_url": f"https://files.yande.re/{post_id}.jpg",
+                "created_at": created_at,
+            }
+
+        pages = [
+            [
+                post(4, now_timestamp - 100),
+                post(3, now_timestamp - 200),
+            ],
+            [
+                post(2, within_month_old),
+                post(1, outside_month),
+            ],
+        ]
+        responses = [
+            SimpleNamespace(
+                raise_for_status=Mock(),
+                json=Mock(return_value=page),
+            )
+            for page in pages
+        ]
+        client = SimpleNamespace(get=AsyncMock(side_effect=responses))
+
+        with patch("bot.YANDERE_PAGE_SIZE", 2):
+            items = await _fetch_yandere_last_30_days(client, now=now)
+
+        self.assertEqual([item.key for item in items], [
+            _yandere_item(page_post).key for page_post in pages[0] + pages[1][:1]
+        ])
+        self.assertEqual(client.get.await_count, 2)
+        self.assertEqual(client.get.await_args_list[1].kwargs["params"]["page"], 2)
 
     def test_reddit_skips_nsfw_posts(self):
         post = {
@@ -338,7 +391,7 @@ class SourceItemTests(unittest.TestCase):
         self.assertEqual(selected, reddit_item)
         self.assertIsNone(_choose_item({"reddit": [reddit_item]}, {reddit_item.key}))
 
-    def test_selects_at_most_ten_unique_unsent_items(self):
+    def test_selects_all_unique_unsent_items(self):
         candidates = [
             _item(
                 "reddit", str(index), "Arknights art",
@@ -352,9 +405,8 @@ class SourceItemTests(unittest.TestCase):
         with patch("bot.random.choice", side_effect=lambda values: values[0]):
             selected = _choose_items({"reddit": items}, set())
 
-        self.assertEqual(MAX_POSTS_PER_RUN, 10)
-        self.assertEqual(len(selected), 10)
-        self.assertEqual(len({item.key for item in selected}), 10)
+        self.assertEqual(len(selected), 15)
+        self.assertEqual(len({item.key for item in selected}), 15)
 
     def test_selects_all_when_fewer_than_ten_new_items_exist(self):
         candidates = [
@@ -403,6 +455,13 @@ class SourceItemTests(unittest.TestCase):
 
 
 class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_yandere_job_polls_every_ten_minutes(self):
+        context = SimpleNamespace(application=SimpleNamespace())
+        with patch("bot._post_yandere_month", new_callable=AsyncMock) as post_yandere:
+            await post_yandere_art(context)
+
+        post_yandere.assert_awaited_once_with(context.application)
+
     async def test_hourly_run_also_selects_newest_available_items(self):
         context = SimpleNamespace(application=SimpleNamespace())
         with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
@@ -413,16 +472,17 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_publishes_latest_items_during_startup_before_hourly_schedule(self):
         application = SimpleNamespace(
             job_queue=SimpleNamespace(run_repeating=Mock()),
-            bot_data={},
+            bot_data={"config": SimpleNamespace(yandere_enabled=True)},
         )
         with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
             await post_on_startup(application)
 
-        application.job_queue.run_repeating.assert_called_once()
-        self.assertEqual(
-            application.job_queue.run_repeating.call_args.kwargs["first"],
-            60 * 60,
-        )
+        self.assertEqual(application.job_queue.run_repeating.call_count, 2)
+        hourly_job, yandere_job = application.job_queue.run_repeating.call_args_list
+        self.assertEqual(hourly_job.kwargs["first"], 60 * 60)
+        self.assertEqual(yandere_job.kwargs["interval"], YANDERE_POLL_INTERVAL_SECONDS)
+        self.assertEqual(yandere_job.kwargs["first"], 0)
+        self.assertEqual(yandere_job.kwargs["name"], "yandere-art-every-10-minutes")
         post_batch.assert_awaited_once_with(application, newest_first=True)
 
     async def test_downloads_image_for_upload_instead_of_passing_remote_url(self):
@@ -530,6 +590,53 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry.caption for entry in media], [_caption(item) for item in items])
         self.assertTrue(all(entry.media.attach_uri for entry in media))
         record_sent.assert_called_once_with(config.database_path, [item.key for item in items])
+
+    async def test_yandere_monthly_batch_sends_all_results_in_albums_of_at_most_ten(self):
+        items = [
+            _item(
+                "yandere", str(index), "Arknights art",
+                f"https://example.com/{index}.jpg",
+                f"https://example.com/{index}", "artist",
+                published=1000 - index,
+            )
+            for index in range(12)
+        ]
+        config = SimpleNamespace(
+            database_path=Path("bot.sqlite3"),
+            channel="@channel",
+            yandere_enabled=True,
+        )
+        bot = SimpleNamespace(send_photo=AsyncMock(), send_media_group=AsyncMock())
+        application = SimpleNamespace(bot_data={"config": config}, bot=bot)
+        sent_batches = []
+
+        def record_sent(_database_path, keys):
+            sent_batches.append(keys)
+
+        with (
+            patch("bot._fetch_yandere_last_30_days", new_callable=AsyncMock, return_value=items),
+            patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._is_repost_permitted", return_value=True),
+            patch(
+                "bot._download_photo",
+                new_callable=AsyncMock,
+                side_effect=[
+                    InputFile(f"{index}".encode(), filename=f"{index}.jpg", attach=True)
+                    for index in range(12)
+                ],
+            ),
+            patch("bot._record_sent_batch", side_effect=record_sent),
+        ):
+            await _post_yandere_month(application)
+
+        self.assertEqual(bot.send_media_group.await_count, 2)
+        album_sizes = [
+            len(call.kwargs["media"])
+            for call in bot.send_media_group.await_args_list
+        ]
+        self.assertEqual(album_sizes, [MAX_MEDIA_GROUP_SIZE, 2])
+        self.assertTrue(all(size <= MAX_MEDIA_GROUP_SIZE for size in album_sizes))
+        self.assertEqual(sum(len(batch) for batch in sent_batches), 12)
 
 
 if __name__ == "__main__":
