@@ -47,6 +47,8 @@ be able to download the image URL. It then uploads the image to Telegram
 (maximum 10 MB per image); broken or unsupported image URLs are skipped without
 interrupting the rest of the batch. Images are buffered in memory only, not
 written to disk, and the buffers are released after the upload finishes.
+Safebooru sample/JPEG versions are preferred over full-size originals to avoid
+Telegram's per-photo size limit where possible.
 
 ## Setup
 

@@ -98,6 +98,7 @@ class SourceItemTests(unittest.TestCase):
             "id": 12,
             "rating": "s",
             "tags": "arknights artist:artist_one",
+            "sample_url": "https://example.com/sample.jpg",
             "file_url": "https://example.com/art.jpg",
         }
         explicit = {**safe, "rating": "e"}
@@ -106,6 +107,7 @@ class SourceItemTests(unittest.TestCase):
         item = _booru_item(safe)
         self.assertIsNotNone(item)
         self.assertEqual(item.creator, "artist_one")
+        self.assertEqual(item.image_url, "https://example.com/sample.jpg")
         self.assertIsNone(_booru_item(explicit))
         unknown_item = _booru_item(unknown_artist)
         self.assertIsNotNone(unknown_item)
@@ -421,6 +423,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsInstance(photo, InputFile)
         self.assertEqual(photo.filename, "art.png")
+        self.assertIsNotNone(photo.attach_uri)
 
     async def test_rejects_non_image_and_oversized_downloads(self):
         def handler(request):
@@ -456,7 +459,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         config = SimpleNamespace(database_path=Path("bot.sqlite3"), channel="@channel")
         bot = SimpleNamespace(send_photo=AsyncMock())
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
-        upload = InputFile(b"image bytes", filename="art.jpg")
+        upload = InputFile(b"image bytes", filename="art.jpg", attach=True)
 
         with (
             patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
@@ -492,7 +495,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         )
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
         photos = [
-            InputFile(f"image {index}".encode(), filename=f"{index}.jpg")
+            InputFile(f"image {index}".encode(), filename=f"{index}.jpg", attach=True)
             for index in range(2)
         ]
 
@@ -510,6 +513,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         media = bot.send_media_group.await_args.kwargs["media"]
         self.assertEqual(len(media), 2)
         self.assertEqual([entry.caption for entry in media], [_caption(item) for item in items])
+        self.assertTrue(all(entry.media.attach_uri for entry in media))
         record_sent.assert_called_once_with(config.database_path, [item.key for item in items])
 
 

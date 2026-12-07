@@ -269,7 +269,7 @@ def _booru_item(post: dict[str, Any]) -> FeedItem | None:
     tags = str(post.get("tags", ""))
     artist_tag = next((tag for tag in tags.split() if tag.casefold().startswith("artist:")), "")
     creator = artist_tag[len("artist:"):] if artist_tag else ""
-    image_url = str(post.get("file_url", ""))
+    image_url = str(post.get("sample_url") or post.get("jpeg_url") or post.get("file_url") or "")
     if not image_url and post.get("base_url") and post.get("image"):
         image_url = (
             f"{str(post['base_url']).rstrip('/')}/"
@@ -617,7 +617,7 @@ async def _download_photo(client: httpx.AsyncClient, image_url: str) -> InputFil
 
     if not size:
         raise ValueError("Image response was empty")
-    return InputFile(b"".join(chunks), filename=f"art.{extension}")
+    return InputFile(b"".join(chunks), filename=f"art.{extension}", attach=True)
 
 
 def _choose_item(
