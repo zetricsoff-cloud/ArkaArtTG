@@ -75,7 +75,7 @@ class Config:
 
         pinterest_access_token = os.environ.get("PINTEREST_ACCESS_TOKEN", "").strip() or None
         x_bearer_token = os.environ.get("X_BEARER_TOKEN", "").strip() or None
-        safebooru_enabled = os.environ.get("SAFEBOORU_ENABLED", "false").strip().casefold() in {
+        safebooru_enabled = os.environ.get("SAFEBOORU_ENABLED", "true").strip().casefold() in {
             "1", "true", "yes", "on",
         }
         sources_configured = any(

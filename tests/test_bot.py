@@ -170,6 +170,26 @@ class SourceItemTests(unittest.TestCase):
 
         self.assertEqual(config.reddit_subreddits, ("Arknights", "r34"))
 
+    def test_safebooru_is_default_source_when_host_has_no_source_settings(self):
+        environ = {
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHANNEL": "@channel",
+        }
+        with patch.dict(os.environ, environ, clear=True):
+            config = Config.from_env()
+
+        self.assertTrue(config.safebooru_enabled)
+
+    def test_explicitly_disabling_safebooru_without_another_source_is_invalid(self):
+        environ = {
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHANNEL": "@channel",
+            "SAFEBOORU_ENABLED": "false",
+        }
+        with patch.dict(os.environ, environ, clear=True):
+            with self.assertRaisesRegex(ValueError, "Configure at least one source"):
+                Config.from_env()
+
     def test_random_source_selection_excludes_previously_sent_items(self):
         booru_item = _item(
             "safebooru", "1", "Arknights art", "https://example.com/1.jpg",

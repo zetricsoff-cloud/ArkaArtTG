@@ -53,15 +53,20 @@ able to fetch the image URL directly.
 
 3. Copy `.env.example` to `.env` for reference. The application reads
    environment variables directly and does not load `.env` automatically.
-   Export the Telegram values and at least one source:
+   Export the Telegram values. Safebooru is enabled by default, so no extra
+   source variable is needed for startup:
 
    ```sh
    export TELEGRAM_BOT_TOKEN="..."
    export TELEGRAM_CHANNEL="@your_public_channel"
-   export SAFEBOORU_ENABLED=true
    export REPOST_ALLOWLIST="safebooru:artist_tag"
    python bot.py
    ```
+
+   Add only artists for whose work you have permission to repost to
+   `REPOST_ALLOWLIST`. Without an allowlist the bot will run, but it will skip
+   every artwork rather than assume repost permission. To disable Safebooru,
+   set `SAFEBOORU_ENABLED=false` and configure another source.
 
    For other sources, set their credentials and options from `.env.example`.
    Reddit requires both OAuth app credentials and `REDDIT_SUBREDDITS`.
