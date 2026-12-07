@@ -18,6 +18,8 @@ from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
 POST_INTERVAL_SECONDS = 60 * 60
+MAX_POSTS_PER_RUN = 10
+POST_SPACING_SECONDS = 2
 NSFW_TERMS = re.compile(r"\b(?:nsfw|adult|explicit|hentai|porn|nude|nudity|r18|ecchi)\b", re.I)
 
 
@@ -473,22 +475,42 @@ def _choose_item(
     return random.choice(ready[source])
 
 
+def _choose_items(
+    candidates: dict[str, list[FeedItem]],
+    sent: set[str],
+    limit: int = MAX_POSTS_PER_RUN,
+) -> list[FeedItem]:
+    selected = []
+    selected_keys = set(sent)
+    while len(selected) < limit:
+        item = _choose_item(candidates, selected_keys)
+        if item is None:
+            break
+        selected.append(item)
+        selected_keys.add(item.key)
+    return selected
+
+
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.application.bot_data["config"]
     candidates = await _collect_candidates(config)
     sent = await asyncio.to_thread(_load_sent_keys, config.database_path)
-    item = _choose_item(candidates, sent)
-    if item is None:
+    items = _choose_items(candidates, sent)
+    if not items:
         logger.info("No new permitted, safe Arknights art found in enabled sources")
         return
 
-    await context.bot.send_photo(
-        chat_id=config.channel,
-        photo=item.image_url,
-        caption=_caption(item),
-    )
-    await asyncio.to_thread(_record_sent, config.database_path, item.key)
-    logger.info("Published an item from %s (%s)", item.source, item.key)
+    for index, item in enumerate(items):
+        await context.bot.send_photo(
+            chat_id=config.channel,
+            photo=item.image_url,
+            caption=_caption(item),
+        )
+        await asyncio.to_thread(_record_sent, config.database_path, item.key)
+        sent.add(item.key)
+        logger.info("Published an item from %s (%s)", item.source, item.key)
+        if index < len(items) - 1:
+            await asyncio.sleep(POST_SPACING_SECONDS)
 
 
 async def post_on_startup(application: Application) -> None:

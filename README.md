@@ -1,8 +1,9 @@
 # ArkaArtTG
 
 Telegram bot that checks configured art sources at startup and once per hour,
-then publishes one new Arknights image. It randomly chooses among enabled
-sources that have eligible items and tracks sent posts in SQLite.
+then publishes up to 10 new Arknights images per hourly run. It randomly
+chooses among enabled sources that have eligible items, spaces posts two
+seconds apart, and tracks sent posts in SQLite.
 
 ## Supported sources
 

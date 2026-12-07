@@ -6,8 +6,10 @@ from unittest.mock import patch
 
 from bot import (
     Config,
+    MAX_POSTS_PER_RUN,
     _booru_item,
     _choose_item,
+    _choose_items,
     _feed_item,
     _is_repost_permitted,
     _item,
@@ -188,6 +190,40 @@ class SourceItemTests(unittest.TestCase):
 
         self.assertEqual(selected, reddit_item)
         self.assertIsNone(_choose_item({"reddit": [reddit_item]}, {reddit_item.key}))
+
+    def test_selects_at_most_ten_unique_unsent_items(self):
+        candidates = [
+            _item(
+                "reddit", str(index), "Arknights art",
+                f"https://example.com/{index}.jpg",
+                f"https://example.com/{index}", "artist",
+            )
+            for index in range(15)
+        ]
+        items = [item for item in candidates if item is not None]
+
+        with patch("bot.random.choice", side_effect=lambda values: values[0]):
+            selected = _choose_items({"reddit": items}, set())
+
+        self.assertEqual(MAX_POSTS_PER_RUN, 10)
+        self.assertEqual(len(selected), 10)
+        self.assertEqual(len({item.key for item in selected}), 10)
+
+    def test_selects_all_when_fewer_than_ten_new_items_exist(self):
+        candidates = [
+            _item(
+                "reddit", str(index), "Arknights art",
+                f"https://example.com/{index}.jpg",
+                f"https://example.com/{index}", "artist",
+            )
+            for index in range(3)
+        ]
+        items = [item for item in candidates if item is not None]
+
+        with patch("bot.random.choice", side_effect=lambda values: values[0]):
+            selected = _choose_items({"reddit": items}, {items[0].key})
+
+        self.assertEqual(len(selected), 2)
 
 
 if __name__ == "__main__":
