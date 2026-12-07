@@ -2,15 +2,16 @@
 
 Telegram bot that checks configured art sources immediately at startup and
 then once per hour. On startup it publishes up to 10 of the newest available
-Arknights images; later runs randomly choose among enabled sources with
-eligible items. Multiple images from a run are sent together as one Telegram
-album, and sent items are tracked in SQLite.
+Arknights images. Every hourly run also prioritizes the newest unsent items
+available from configured sources. Multiple images from a run are sent
+together as one Telegram album, and sent items are tracked in SQLite.
 
 ## Supported sources
 
-- **Safebooru** — public DAPI; only posts rated `safe` are considered. Artist
-  attribution is included when the post provides an artist tag. Its XML DAPI
-  response is parsed directly, and results are sorted by newest post ID.
+- **Safebooru** — public DAPI; `safe` and `questionable` ratings are considered,
+  swimwear is allowed, and `explicit` plus tags indicating nudity are filtered
+  out. Artist attribution is included when the post provides an artist tag.
+  Its XML DAPI response is parsed directly, and results are sorted by newest post ID.
 - **Yande.re** — public JSON API; only safe-rated Arknights posts are considered.
   Some entries link to an original Pixiv page, but this is not direct Pixiv search.
 - **Reddit** — official Data API using OAuth app credentials; search is limited
@@ -37,10 +38,11 @@ API access alone does not grant those rights.
 The bot does not use a per-artist allowlist. A source is skipped unless it is
 listed explicitly or the setting is `all`.
 
-Known adult/NSFW flags, Safebooru ratings other than `safe`, and common NSFW
-keywords are filtered out. This relies on platform metadata and text; it cannot
-visually classify an image or correct missing/incorrect source labels. Review
-each source's output and use only sources with suitable content.
+Explicit ratings and metadata tags indicating nudity are filtered out;
+swimsuits and bikinis are allowed. Safebooru `questionable` is included unless
+its tags indicate nudity. This relies on platform metadata and text; the bot
+cannot visually classify an image or correct missing/incorrect source labels.
+Review each source's output and use only sources with suitable content.
 
 Every post includes its source link and creator attribution. The bot host must
 be able to download the image URL. It then uploads the image to Telegram

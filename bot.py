@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 POST_INTERVAL_SECONDS = 60 * 60
 MAX_POSTS_PER_RUN = 10
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-NSFW_TERMS = re.compile(r"\b(?:nsfw|adult|explicit|hentai|porn|nude|nudity|r18|ecchi)\b", re.I)
+BLOCKED_CONTENT_TERMS = re.compile(
+    r"\b(?:nsfw|explicit|hentai|porn|nude|nudity|naked|topless|bottomless|"
+    r"no\s+clothes|unclothed|uncensored|nipples?|genitals?|penis|vagina|r18)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -172,7 +176,8 @@ def _item(
     creator = creator.strip().lstrip("@")
     if "arknights" not in f"{title} {searchable_text}".casefold():
         return None
-    if nsfw or NSFW_TERMS.search(f"{title} {searchable_text}"):
+    normalized_text = re.sub(r"[_-]+", " ", f"{title} {searchable_text}")
+    if nsfw or BLOCKED_CONTENT_TERMS.search(normalized_text):
         return None
     if not _is_http_url(image_url) or not _is_http_url(source_url):
         return None
@@ -219,7 +224,7 @@ def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
     )
     summary = str(entry.get("summary", ""))
     searchable_text = f"{tags} {summary}"
-    if NSFW_TERMS.search(f"{title} {searchable_text}"):
+    if BLOCKED_CONTENT_TERMS.search(re.sub(r"[_-]+", " ", f"{title} {searchable_text}")):
         return None
 
     image_url = ""
@@ -264,7 +269,7 @@ def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
 
 def _booru_item(post: dict[str, Any]) -> FeedItem | None:
     rating = str(post.get("rating", "")).casefold()
-    if rating != "s":
+    if rating not in {"s", "q"}:
         return None
     tags = str(post.get("tags", ""))
     artist_tag = next((tag for tag in tags.split() if tag.casefold().startswith("artist:")), "")
@@ -448,7 +453,7 @@ async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
     response = await client.get(
         "https://safebooru.org/index.php",
         params={"page": "dapi", "s": "post", "q": "index",
-                "limit": "1000", "tags": "arknights rating:safe sort:id:desc"},
+                "limit": "1000", "tags": "arknights sort:id:desc"},
     )
     response.raise_for_status()
     posts = _parse_safebooru_posts(response.content)
@@ -721,7 +726,7 @@ async def _post_art_batch(application: Application, *, newest_first: bool = Fals
 
 
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _post_art_batch(context.application)
+    await _post_art_batch(context.application, newest_first=True)
 
 
 async def post_on_startup(application: Application) -> None:

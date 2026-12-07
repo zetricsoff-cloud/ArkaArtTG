@@ -26,6 +26,7 @@ from bot import (
     _yandere_item,
     _x_items,
     _post_art_batch,
+    post_next_art,
     post_on_startup,
 )
 
@@ -93,7 +94,7 @@ class SourceItemTests(unittest.TestCase):
         self.assertIsNone(_feed_item(no_image))
         self.assertIsNone(_feed_item(nsfw))
 
-    def test_booru_requires_safe_rating_and_known_artist(self):
+    def test_booru_allows_swimwear_and_questionable_but_skips_nudity(self):
         safe = {
             "id": 12,
             "rating": "s",
@@ -101,15 +102,22 @@ class SourceItemTests(unittest.TestCase):
             "sample_url": "https://example.com/sample.jpg",
             "file_url": "https://example.com/art.jpg",
         }
+        questionable = {**safe, "id": 13, "rating": "q"}
         explicit = {**safe, "rating": "e"}
-        unknown_artist = {**safe, "tags": "arknights"}
+        swimsuit = {**questionable, "tags": "arknights artist:artist_one swimsuit bikini"}
+        nude_tag = {**questionable, "tags": "arknights artist:artist_one nude"}
+        topless_tag = {**questionable, "tags": "arknights artist:artist_one topless"}
 
         item = _booru_item(safe)
         self.assertIsNotNone(item)
         self.assertEqual(item.creator, "artist_one")
         self.assertEqual(item.image_url, "https://example.com/sample.jpg")
+        self.assertIsNotNone(_booru_item(questionable))
+        self.assertIsNotNone(_booru_item(swimsuit))
         self.assertIsNone(_booru_item(explicit))
-        unknown_item = _booru_item(unknown_artist)
+        self.assertIsNone(_booru_item(nude_tag))
+        self.assertIsNone(_booru_item(topless_tag))
+        unknown_item = _booru_item({**safe, "tags": "arknights"})
         self.assertIsNotNone(unknown_item)
         self.assertEqual(unknown_item.creator, "")
 
@@ -395,6 +403,13 @@ class SourceItemTests(unittest.TestCase):
 
 
 class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hourly_run_also_selects_newest_available_items(self):
+        context = SimpleNamespace(application=SimpleNamespace())
+        with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
+            await post_next_art(context)
+
+        post_batch.assert_awaited_once_with(context.application, newest_first=True)
+
     async def test_publishes_latest_items_during_startup_before_hourly_schedule(self):
         application = SimpleNamespace(
             job_queue=SimpleNamespace(run_repeating=Mock()),
