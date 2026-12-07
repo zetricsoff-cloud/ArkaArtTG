@@ -31,10 +31,8 @@ source's terms explicitly permit broad image republication. Valid values:
 `safebooru`, `reddit`, `pinterest`, `x`, `feed`. Do not assume that a publicly
 accessible API or user-uploaded image grants this permission.
 
-For creator-specific permission, use `REPOST_ALLOWLIST` with entries such as
-`reddit:artistname,x:artistname,safebooru:artist_tag`. Pinterest uses the
-returned board-owner ID; RSS/Atom uses the feed author's name. Entries are
-case-insensitive. If neither setting authorizes an item, the bot skips it.
+The bot does not use a per-artist allowlist. If a source is not explicitly
+enabled in `REPOST_ALLOWED_SOURCES`, its images are skipped.
 
 Known adult/NSFW flags, Safebooru ratings other than `safe`, and common NSFW
 keywords are filtered out. This relies on platform metadata and text; it cannot
@@ -69,10 +67,8 @@ able to fetch the image URL directly.
    python bot.py
    ```
 
-   If the source does not grant broad repost permission, leave
-   `REPOST_ALLOWED_SOURCES` empty and add only permitted creators to
-   `REPOST_ALLOWLIST`. With no permission settings the bot runs but skips all
-   images rather than assuming permission. To disable Safebooru, set
+   Without a source-wide permission setting the bot runs but skips all images
+   rather than assuming permission. To disable Safebooru, set
    `SAFEBOORU_ENABLED=false` and configure another source.
 
    For other sources, set their credentials and options from `.env.example`.

@@ -32,7 +32,6 @@ class Config:
     token: str
     channel: str
     database_path: Path
-    repost_allowlist: frozenset[str]
     repost_allowed_sources: frozenset[str]
     feed_url: str | None
     safebooru_enabled: bool
@@ -92,11 +91,6 @@ class Config:
                 "REDDIT_SUBREDDITS, PINTEREST_ACCESS_TOKEN, or X_BEARER_TOKEN"
             )
 
-        allowlist = frozenset(
-            entry.strip().casefold()
-            for entry in os.environ.get("REPOST_ALLOWLIST", "").split(",")
-            if entry.strip()
-        )
         allowed_sources = frozenset(
             entry.strip().casefold()
             for entry in os.environ.get("REPOST_ALLOWED_SOURCES", "").split(",")
@@ -108,17 +102,16 @@ class Config:
             raise ValueError(
                 "Unknown REPOST_ALLOWED_SOURCES: " + ", ".join(sorted(invalid_sources))
             )
-        if not allowlist and not allowed_sources:
+        if not allowed_sources:
             logger.warning(
-                "No repost permissions configured; set REPOST_ALLOWLIST or "
-                "REPOST_ALLOWED_SOURCES for sources that explicitly permit reposting"
+                "No source-wide repost permissions configured; set "
+                "REPOST_ALLOWED_SOURCES only for sources that explicitly permit reposting"
             )
 
         return cls(
             token=token,
             channel=channel,
             database_path=Path(os.environ.get("DATABASE_PATH", "bot.sqlite3")),
-            repost_allowlist=allowlist,
             repost_allowed_sources=allowed_sources,
             feed_url=feed_url,
             safebooru_enabled=safebooru_enabled,
@@ -199,9 +192,7 @@ def _published_timestamp(value: Any) -> float:
 
 
 def _is_repost_permitted(item: FeedItem, config: Config) -> bool:
-    if item.source.casefold() in config.repost_allowed_sources:
-        return True
-    return bool(item.creator) and f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
+    return item.source.casefold() in config.repost_allowed_sources
 
 
 def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:

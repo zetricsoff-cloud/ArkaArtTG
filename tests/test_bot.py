@@ -36,13 +36,12 @@ class SourceItemTests(unittest.TestCase):
             </rss>"""
         ).entries[0]
 
-    def make_config(self, allowlist: frozenset[str]) -> Config:
+    def make_config(self, allowed_sources: frozenset[str] = frozenset()) -> Config:
         return Config(
             token="token",
             channel="@channel",
             database_path=Path("bot.sqlite3"),
-            repost_allowlist=allowlist,
-            repost_allowed_sources=frozenset(),
+            repost_allowed_sources=allowed_sources,
             feed_url=None,
             safebooru_enabled=False,
             reddit_client_id=None,
@@ -177,14 +176,14 @@ class SourceItemTests(unittest.TestCase):
         sensitive = {**response, "data": [{**response["data"][0], "possibly_sensitive": True}]}
         self.assertEqual(_x_items(sensitive), [])
 
-    def test_repost_requires_explicit_creator_allowlist(self):
+    def test_repost_requires_explicit_source_permission(self):
         item = _item(
             "reddit", "post1", "Arknights art", "https://example.com/art.jpg",
             "https://reddit.com/post1", "artist",
         )
         self.assertIsNotNone(item)
-        self.assertTrue(_is_repost_permitted(item, self.make_config(frozenset({"reddit:artist"}))))
-        self.assertFalse(_is_repost_permitted(item, self.make_config(frozenset())))
+        self.assertTrue(_is_repost_permitted(item, self.make_config(frozenset({"reddit"}))))
+        self.assertFalse(_is_repost_permitted(item, self.make_config()))
 
     def test_source_wide_repost_permission_requires_explicit_source_setting(self):
         item = _item(
@@ -192,29 +191,19 @@ class SourceItemTests(unittest.TestCase):
             "https://example.com/post1", "artist",
         )
         self.assertIsNotNone(item)
-        config = self.make_config(frozenset())
+        config = self.make_config()
         self.assertFalse(_is_repost_permitted(item, config))
-        permitted_config = Config(
-            **{
-                **config.__dict__,
-                "repost_allowed_sources": frozenset({"feed"}),
-            }
-        )
+        permitted_config = self.make_config(frozenset({"feed"}))
         self.assertTrue(_is_repost_permitted(item, permitted_config))
 
-    def test_source_wide_permission_allows_missing_artist_but_artist_allowlist_does_not(self):
+    def test_source_permission_applies_without_artist_allowlist(self):
         item = _item(
             "safebooru", "post1", "Arknights art", "https://example.com/art.jpg",
             "https://example.com/post1", "",
         )
         self.assertIsNotNone(item)
-        self.assertFalse(_is_repost_permitted(item, self.make_config(frozenset({"safebooru:artist"}))))
-        source_allowed = Config(
-            **{
-                **self.make_config(frozenset()).__dict__,
-                "repost_allowed_sources": frozenset({"safebooru"}),
-            }
-        )
+        self.assertFalse(_is_repost_permitted(item, self.make_config()))
+        source_allowed = self.make_config(frozenset({"safebooru"}))
         self.assertTrue(_is_repost_permitted(item, source_allowed))
         self.assertNotIn("Artist:", _caption(item))
 
