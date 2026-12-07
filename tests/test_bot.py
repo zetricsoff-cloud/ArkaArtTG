@@ -1,6 +1,7 @@
 import feedparser
 import httpx
 import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
@@ -23,6 +24,7 @@ from bot import (
     _fetch_yandere_last_30_days,
     _is_repost_permitted,
     _item,
+    _load_sent_image_hashes,
     _parse_safebooru_posts,
     _pinterest_items,
     _published_timestamp,
@@ -31,6 +33,7 @@ from bot import (
     _x_items,
     _post_art_batch,
     _post_yandere_month,
+    _publish_items,
     post_yandere_art,
     post_next_art,
     post_on_startup,
@@ -539,6 +542,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
             patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._load_sent_image_hashes", return_value=set()),
             patch("bot._choose_items", return_value=[first, second]),
             patch(
                 "bot._download_photo",
@@ -552,7 +556,8 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         bot.send_photo.assert_awaited_once()
         self.assertEqual(bot.send_photo.await_args.kwargs["photo"], upload)
-        record_sent.assert_called_once_with(config.database_path, [second.key])
+        record_sent.assert_called_once()
+        self.assertEqual(record_sent.call_args.args[:2], (config.database_path, [second.key]))
 
     async def test_multiple_arts_are_sent_in_one_media_group(self):
         items = [
@@ -577,6 +582,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
             patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._load_sent_image_hashes", return_value=set()),
             patch("bot._choose_items", return_value=items),
             patch("bot._download_photo", new_callable=AsyncMock, side_effect=photos),
             patch("bot._record_sent_batch") as record_sent,
@@ -589,7 +595,40 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(media), 2)
         self.assertEqual([entry.caption for entry in media], [_caption(item) for item in items])
         self.assertTrue(all(entry.media.attach_uri for entry in media))
-        record_sent.assert_called_once_with(config.database_path, [item.key for item in items])
+        record_sent.assert_called_once()
+        self.assertEqual(
+            record_sent.call_args.args[:2],
+            (config.database_path, [item.key for item in items]),
+        )
+
+    async def test_same_image_from_another_source_is_not_republished(self):
+        first = _item(
+            "yandere", "one", "Arknights art", "https://example.com/one.jpg",
+            "https://example.com/one", "artist",
+        )
+        duplicate = _item(
+            "safebooru", "two", "Arknights art", "https://example.com/two.jpg",
+            "https://example.com/two", "artist",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config = SimpleNamespace(
+                database_path=Path(directory) / "bot.sqlite3",
+                channel="@channel",
+            )
+            bot = SimpleNamespace(
+                send_photo=AsyncMock(),
+                send_media_group=AsyncMock(),
+            )
+            application = SimpleNamespace(bot_data={"config": config}, bot=bot)
+            photo = InputFile(b"same image data", filename="art.jpg", attach=True)
+
+            with patch("bot._download_photo", new_callable=AsyncMock, return_value=photo):
+                await _publish_items(application, [first])
+                await _publish_items(application, [duplicate])
+
+            bot.send_photo.assert_awaited_once()
+            bot.send_media_group.assert_not_awaited()
+            self.assertEqual(len(_load_sent_image_hashes(config.database_path)), 1)
 
     async def test_yandere_monthly_batch_sends_all_results_in_albums_of_at_most_ten(self):
         items = [
@@ -610,12 +649,13 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
         sent_batches = []
 
-        def record_sent(_database_path, keys):
+        def record_sent(_database_path, keys, _content_hashes):
             sent_batches.append(keys)
 
         with (
             patch("bot._fetch_yandere_last_30_days", new_callable=AsyncMock, return_value=items),
             patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._load_sent_image_hashes", return_value=set()),
             patch("bot._is_repost_permitted", return_value=True),
             patch(
                 "bot._download_photo",

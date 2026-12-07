@@ -5,7 +5,9 @@ Safebooru and other configured sources are checked hourly. Yande.re is checked
 immediately and then every 10 minutes; each check looks through all pages for
 Arknights posts from the rolling last 30 days and sends every new, unsent match.
 Every new, unsent match from each source is sent; media groups contain at most
-10 images each. Sent items are tracked in SQLite.
+10 images each. Previously published images are detected by their downloaded
+file content and skipped across sources; sent items and image fingerprints are
+tracked in SQLite.
 
 ## Supported sources
 

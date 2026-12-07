@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -609,7 +610,7 @@ async def _collect_candidates(config: Config) -> dict[str, list[FeedItem]]:
 
 
 def _load_sent_keys(database_path: Path) -> set[str]:
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS sent_items "
             "(item_key TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
@@ -617,11 +618,28 @@ def _load_sent_keys(database_path: Path) -> set[str]:
         return {row[0] for row in connection.execute("SELECT item_key FROM sent_items")}
 
 
-def _record_sent_batch(database_path: Path, keys: list[str]) -> None:
-    with sqlite3.connect(database_path) as connection:
+def _load_sent_image_hashes(database_path: Path) -> set[str]:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_images "
+            "(content_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        return {row[0] for row in connection.execute("SELECT content_hash FROM sent_images")}
+
+
+def _record_sent_batch(
+    database_path: Path,
+    keys: list[str],
+    content_hashes: list[str],
+) -> None:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.executemany(
-            "INSERT INTO sent_items (item_key) VALUES (?)",
+            "INSERT OR IGNORE INTO sent_items (item_key) VALUES (?)",
             ((key,) for key in keys),
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO sent_images (content_hash) VALUES (?)",
+            ((content_hash,) for content_hash in content_hashes),
         )
 
 
@@ -719,58 +737,83 @@ async def _post_art_batch(application: Application, *, newest_first: bool = Fals
 
 async def _publish_items(application: Application, items: list[FeedItem]) -> None:
     config: Config = application.bot_data["config"]
-    async with httpx.AsyncClient(
-        timeout=25,
-        headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
-        follow_redirects=True,
-    ) as image_client:
-        for offset in range(0, len(items), MAX_MEDIA_GROUP_SIZE):
-            batch = items[offset:offset + MAX_MEDIA_GROUP_SIZE]
-            uploaded_items = []
-            for item in batch:
+    publish_lock = application.bot_data.setdefault("_publish_lock", asyncio.Lock())
+    async with publish_lock:
+        sent_keys = await asyncio.to_thread(_load_sent_keys, config.database_path)
+        seen_hashes = await asyncio.to_thread(
+            _load_sent_image_hashes, config.database_path
+        )
+        pending = [item for item in items if item.key not in sent_keys]
+        async with httpx.AsyncClient(
+            timeout=25,
+            headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
+            follow_redirects=True,
+        ) as image_client:
+            for offset in range(0, len(pending), MAX_MEDIA_GROUP_SIZE):
+                batch = pending[offset:offset + MAX_MEDIA_GROUP_SIZE]
+                uploaded_items = []
+                batch_hashes = set()
+                for item in batch:
+                    try:
+                        photo = await _download_photo(image_client, item.image_url)
+                    except (httpx.HTTPError, ValueError) as error:
+                        logger.warning(
+                            "Could not download item from %s (%s); skipping: %s",
+                            item.source,
+                            item.key,
+                            error,
+                        )
+                        continue
+                    content_hash = hashlib.sha256(photo.input_file_content).hexdigest()
+                    if content_hash in seen_hashes or content_hash in batch_hashes:
+                        logger.info(
+                            "Skipping duplicate image from %s (%s)",
+                            item.source,
+                            item.key,
+                        )
+                        continue
+                    batch_hashes.add(content_hash)
+                    seen_hashes.add(content_hash)
+                    uploaded_items.append((item, photo, content_hash))
+
+                if not uploaded_items:
+                    continue
+
                 try:
-                    photo = await _download_photo(image_client, item.image_url)
-                except (httpx.HTTPError, ValueError) as error:
+                    if len(uploaded_items) == 1:
+                        item, photo, _ = uploaded_items[0]
+                        await application.bot.send_photo(
+                            chat_id=config.channel,
+                            photo=photo,
+                            caption=_caption(item),
+                        )
+                    else:
+                        media = [
+                            InputMediaPhoto(media=photo, caption=_caption(item))
+                            for item, photo, _ in uploaded_items
+                        ]
+                        await application.bot.send_media_group(
+                            chat_id=config.channel,
+                            media=media,
+                        )
+                except TelegramError as error:
                     logger.warning(
-                        "Could not download item from %s (%s); skipping: %s",
-                        item.source,
-                        item.key,
+                        "Could not publish art album; these items will be retried next run: %s",
                         error,
                     )
                     continue
-                uploaded_items.append((item, photo))
 
-            if not uploaded_items:
-                continue
-
-            try:
-                if len(uploaded_items) == 1:
-                    item, photo = uploaded_items[0]
-                    await application.bot.send_photo(
-                        chat_id=config.channel,
-                        photo=photo,
-                        caption=_caption(item),
-                    )
-                else:
-                    media = [
-                        InputMediaPhoto(media=photo, caption=_caption(item))
-                        for item, photo in uploaded_items
-                    ]
-                    await application.bot.send_media_group(
-                        chat_id=config.channel,
-                        media=media,
-                    )
-            except TelegramError as error:
-                logger.warning(
-                    "Could not publish art album; these items will be retried next run: %s",
-                    error,
+                item_keys = [item.key for item, _, _ in uploaded_items]
+                content_hashes = [content_hash for _, _, content_hash in uploaded_items]
+                await asyncio.to_thread(
+                    _record_sent_batch,
+                    config.database_path,
+                    item_keys,
+                    content_hashes,
                 )
-                continue
-
-            item_keys = [item.key for item, _ in uploaded_items]
-            await asyncio.to_thread(_record_sent_batch, config.database_path, item_keys)
-            for item, _ in uploaded_items:
-                logger.info("Published an item from %s (%s)", item.source, item.key)
+                sent_keys.update(item_keys)
+                for item, _, _ in uploaded_items:
+                    logger.info("Published an item from %s (%s)", item.source, item.key)
 
 
 async def _post_yandere_month(application: Application) -> None:
