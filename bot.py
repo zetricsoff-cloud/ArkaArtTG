@@ -18,12 +18,13 @@ from xml.etree import ElementTree
 import feedparser
 import httpx
 from telegram.error import TelegramError
+from telegram import InputFile, InputMediaPhoto
 from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
 POST_INTERVAL_SECONDS = 60 * 60
 MAX_POSTS_PER_RUN = 10
-POST_SPACING_SECONDS = 2
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 NSFW_TERMS = re.compile(r"\b(?:nsfw|adult|explicit|hentai|porn|nude|nudity|r18|ecchi)\b", re.I)
 
 
@@ -35,6 +36,7 @@ class Config:
     repost_allowed_sources: frozenset[str]
     feed_url: str | None
     safebooru_enabled: bool
+    yandere_enabled: bool
     reddit_client_id: str | None
     reddit_client_secret: str | None
     reddit_subreddits: tuple[str, ...]
@@ -82,21 +84,31 @@ class Config:
         safebooru_enabled = os.environ.get("SAFEBOORU_ENABLED", "true").strip().casefold() in {
             "1", "true", "yes", "on",
         }
+        yandere_enabled = os.environ.get("YANDERE_ENABLED", "true").strip().casefold() in {
+            "1", "true", "yes", "on",
+        }
         sources_configured = any(
-            (feed_url, safebooru_enabled, reddit_subreddits, pinterest_access_token, x_bearer_token)
+            (
+                feed_url,
+                safebooru_enabled,
+                yandere_enabled,
+                reddit_subreddits,
+                pinterest_access_token,
+                x_bearer_token,
+            )
         )
         if not sources_configured:
             raise ValueError(
-                "Configure at least one source: ART_FEED_URL, SAFEBOORU_ENABLED, "
+                "Configure at least one source: ART_FEED_URL, SAFEBOORU_ENABLED, YANDERE_ENABLED, "
                 "REDDIT_SUBREDDITS, PINTEREST_ACCESS_TOKEN, or X_BEARER_TOKEN"
             )
 
         allowed_sources = frozenset(
             entry.strip().casefold()
-            for entry in os.environ.get("REPOST_ALLOWED_SOURCES", "").split(",")
+            for entry in os.environ.get("REPOST_ALLOWED_SOURCES", "all").split(",")
             if entry.strip()
         )
-        valid_sources = {"safebooru", "reddit", "pinterest", "x", "feed"}
+        valid_sources = {"all", "safebooru", "yandere", "reddit", "pinterest", "x", "feed"}
         invalid_sources = allowed_sources - valid_sources
         if invalid_sources:
             raise ValueError(
@@ -115,6 +127,7 @@ class Config:
             repost_allowed_sources=allowed_sources,
             feed_url=feed_url,
             safebooru_enabled=safebooru_enabled,
+            yandere_enabled=yandere_enabled,
             reddit_client_id=reddit_client_id,
             reddit_client_secret=reddit_client_secret,
             reddit_subreddits=reddit_subreddits,
@@ -192,7 +205,10 @@ def _published_timestamp(value: Any) -> float:
 
 
 def _is_repost_permitted(item: FeedItem, config: Config) -> bool:
-    return item.source.casefold() in config.repost_allowed_sources
+    return (
+        "all" in config.repost_allowed_sources
+        or item.source.casefold() in config.repost_allowed_sources
+    )
 
 
 def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
@@ -293,6 +309,33 @@ def _parse_safebooru_posts(content: bytes) -> list[dict[str, Any]]:
     if root.tag != "posts":
         raise ValueError(f"Unexpected Safebooru XML root: {root.tag}")
     return [post.attrib for post in root.findall("post")]
+
+
+def _yandere_item(post: dict[str, Any]) -> FeedItem | None:
+    if str(post.get("rating", "")).casefold() != "s":
+        return None
+
+    tags = str(post.get("tags", ""))
+    artist_tag = next(
+        (tag for tag in tags.split() if tag.casefold().startswith("artist:")),
+        "",
+    )
+    creator = artist_tag[len("artist:"):] if artist_tag else str(post.get("author", ""))
+    post_id = str(post.get("id", ""))
+    source_url = str(post.get("source", "")).strip()
+    if not _is_http_url(source_url):
+        source_url = f"https://yande.re/post/show/{post_id}"
+
+    return _item(
+        "yandere",
+        post_id,
+        "Arknights art",
+        str(post.get("jpeg_url") or post.get("sample_url") or post.get("file_url") or ""),
+        source_url,
+        creator,
+        searchable_text=tags,
+        published=_published_timestamp(post.get("created_at")),
+    )
 
 
 def _reddit_item(post: dict[str, Any]) -> FeedItem | None:
@@ -412,6 +455,18 @@ async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
     return [item for post in posts if isinstance(post, dict) and (item := _booru_item(post))]
 
 
+async def _fetch_yandere(client: httpx.AsyncClient) -> list[FeedItem]:
+    response = await client.get(
+        "https://yande.re/post.json",
+        params={"tags": "arknights rating:s", "limit": "100"},
+    )
+    response.raise_for_status()
+    posts = response.json()
+    if not isinstance(posts, list):
+        raise ValueError("Yande.re returned an unexpected response")
+    return [item for post in posts if isinstance(post, dict) and (item := _yandere_item(post))]
+
+
 async def _fetch_reddit(client: httpx.AsyncClient, config: Config) -> list[FeedItem]:
     if not config.reddit_client_id or not config.reddit_client_secret:
         raise ValueError("Reddit API credentials are required when Reddit is enabled")
@@ -486,6 +541,8 @@ async def _collect_candidates(config: Config) -> dict[str, list[FeedItem]]:
             tasks["feed"] = _fetch_feed(client, config.feed_url)
         if config.safebooru_enabled:
             tasks["safebooru"] = _fetch_safebooru(client)
+        if config.yandere_enabled:
+            tasks["yandere"] = _fetch_yandere(client)
         if config.reddit_subreddits:
             tasks["reddit"] = _fetch_reddit(client, config)
         if config.pinterest_access_token:
@@ -515,15 +572,52 @@ def _load_sent_keys(database_path: Path) -> set[str]:
         return {row[0] for row in connection.execute("SELECT item_key FROM sent_items")}
 
 
-def _record_sent(database_path: Path, key: str) -> None:
+def _record_sent_batch(database_path: Path, keys: list[str]) -> None:
     with sqlite3.connect(database_path) as connection:
-        connection.execute("INSERT INTO sent_items (item_key) VALUES (?)", (key,))
+        connection.executemany(
+            "INSERT INTO sent_items (item_key) VALUES (?)",
+            ((key,) for key in keys),
+        )
 
 
 def _caption(item: FeedItem) -> str:
     attribution = f"\nArtist: {item.creator}" if item.creator else ""
     caption = f"{item.title}{attribution}\nSource: {item.source_url}"
     return caption[:1024]
+
+
+async def _download_photo(client: httpx.AsyncClient, image_url: str) -> InputFile:
+    if not _is_http_url(image_url):
+        raise ValueError("Image URL must use http or https")
+
+    async with client.stream("GET", image_url) as response:
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        extensions = {
+            "image/jpeg": "jpg",
+            "image/jpg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        }
+        extension = extensions.get(content_type)
+        if extension is None:
+            raise ValueError(f"Unsupported image content type: {content_type or 'missing'}")
+
+        content_length = response.headers.get("content-length")
+        if content_length and int(content_length) > MAX_IMAGE_BYTES:
+            raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES}-byte upload limit")
+
+        chunks = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > MAX_IMAGE_BYTES:
+                raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES}-byte upload limit")
+            chunks.append(chunk)
+
+    if not size:
+        raise ValueError("Image response was empty")
+    return InputFile(b"".join(chunks), filename=f"art.{extension}")
 
 
 def _choose_item(
@@ -576,17 +670,54 @@ async def _post_art_batch(application: Application, *, newest_first: bool = Fals
         logger.info("No new permitted, safe Arknights art found in enabled sources")
         return
 
-    for index, item in enumerate(items):
-        await application.bot.send_photo(
-            chat_id=config.channel,
-            photo=item.image_url,
-            caption=_caption(item),
-        )
-        await asyncio.to_thread(_record_sent, config.database_path, item.key)
-        sent.add(item.key)
-        logger.info("Published an item from %s (%s)", item.source, item.key)
-        if index < len(items) - 1:
-            await asyncio.sleep(POST_SPACING_SECONDS)
+    async with httpx.AsyncClient(
+        timeout=25,
+        headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
+        follow_redirects=True,
+    ) as image_client:
+        uploaded_items = []
+        for item in items:
+            try:
+                photo = await _download_photo(image_client, item.image_url)
+            except (httpx.HTTPError, ValueError) as error:
+                logger.warning(
+                    "Could not download item from %s (%s); skipping: %s",
+                    item.source,
+                    item.key,
+                    error,
+                )
+                continue
+            uploaded_items.append((item, photo))
+
+        if not uploaded_items:
+            return
+
+        try:
+            if len(uploaded_items) == 1:
+                item, photo = uploaded_items[0]
+                await application.bot.send_photo(
+                    chat_id=config.channel,
+                    photo=photo,
+                    caption=_caption(item),
+                )
+            else:
+                media = [
+                    InputMediaPhoto(media=photo, caption=_caption(item))
+                    for item, photo in uploaded_items
+                ]
+                await application.bot.send_media_group(
+                    chat_id=config.channel,
+                    media=media,
+                )
+        except TelegramError as error:
+            logger.warning("Could not publish art batch to Telegram; will retry next run: %s", error)
+            return
+
+        item_keys = [item.key for item, _ in uploaded_items]
+        await asyncio.to_thread(_record_sent_batch, config.database_path, item_keys)
+        for item, _ in uploaded_items:
+            sent.add(item.key)
+            logger.info("Published an item from %s (%s)", item.source, item.key)
 
 
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:

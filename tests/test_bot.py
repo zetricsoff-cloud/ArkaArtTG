@@ -1,17 +1,21 @@
 import feedparser
+import httpx
 import os
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
+from telegram import InputFile
 from unittest.mock import AsyncMock, Mock, patch
 
 from bot import (
     Config,
+    MAX_IMAGE_BYTES,
     MAX_POSTS_PER_RUN,
     _booru_item,
     _caption,
     _choose_item,
     _choose_items,
+    _download_photo,
     _feed_item,
     _is_repost_permitted,
     _item,
@@ -19,7 +23,9 @@ from bot import (
     _pinterest_items,
     _published_timestamp,
     _reddit_item,
+    _yandere_item,
     _x_items,
+    _post_art_batch,
     post_on_startup,
 )
 
@@ -44,6 +50,7 @@ class SourceItemTests(unittest.TestCase):
             repost_allowed_sources=allowed_sources,
             feed_url=None,
             safebooru_enabled=False,
+            yandere_enabled=False,
             reddit_client_id=None,
             reddit_client_secret=None,
             reddit_subreddits=(),
@@ -124,6 +131,25 @@ class SourceItemTests(unittest.TestCase):
             _parse_safebooru_posts(b"")
         with self.assertRaisesRegex(ValueError, "search down"):
             _parse_safebooru_posts(b"<error>search down</error>")
+
+    def test_yandere_item_uses_pixiv_original_link_and_safe_rating(self):
+        post = {
+            "id": 123,
+            "rating": "s",
+            "tags": "arknights artist:artist_one",
+            "jpeg_url": "https://files.yande.re/image.jpg",
+            "source": "https://www.pixiv.net/artworks/123456",
+            "created_at": 1795070226,
+        }
+
+        item = _yandere_item(post)
+
+        self.assertIsNotNone(item)
+        self.assertEqual(item.source, "yandere")
+        self.assertEqual(item.image_url, "https://files.yande.re/image.jpg")
+        self.assertEqual(item.source_url, post["source"])
+        self.assertEqual(item.creator, "artist_one")
+        self.assertIsNone(_yandere_item({**post, "rating": "q"}))
 
     def test_reddit_skips_nsfw_posts(self):
         post = {
@@ -218,6 +244,24 @@ class SourceItemTests(unittest.TestCase):
 
         self.assertEqual(config.repost_allowed_sources, frozenset({"feed", "reddit"}))
 
+    def test_config_defaults_to_all_sources_when_repost_permission_is_not_set(self):
+        environ = {
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHANNEL": "@channel",
+        }
+        with patch.dict(os.environ, environ, clear=True):
+            config = Config.from_env()
+
+        self.assertEqual(config.repost_allowed_sources, frozenset({"all"}))
+
+    def test_all_source_permission_allows_every_connected_source(self):
+        item = _item(
+            "yandere", "post1", "Arknights art", "https://example.com/art.jpg",
+            "https://yande.re/post/show/post1", "artist",
+        )
+        self.assertIsNotNone(item)
+        self.assertTrue(_is_repost_permitted(item, self.make_config(frozenset({"all"}))))
+
     def test_config_rejects_unknown_repost_source(self):
         environ = {
             "TELEGRAM_BOT_TOKEN": "token",
@@ -250,12 +294,14 @@ class SourceItemTests(unittest.TestCase):
             config = Config.from_env()
 
         self.assertTrue(config.safebooru_enabled)
+        self.assertTrue(config.yandere_enabled)
 
     def test_explicitly_disabling_safebooru_without_another_source_is_invalid(self):
         environ = {
             "TELEGRAM_BOT_TOKEN": "token",
             "TELEGRAM_CHANNEL": "@channel",
             "SAFEBOORU_ENABLED": "false",
+            "YANDERE_ENABLED": "false",
         }
         with patch.dict(os.environ, environ, clear=True):
             with self.assertRaisesRegex(ValueError, "Configure at least one source"):
@@ -361,6 +407,110 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
             60 * 60,
         )
         post_batch.assert_awaited_once_with(application, newest_first=True)
+
+    async def test_downloads_image_for_upload_instead_of_passing_remote_url(self):
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "image/png"},
+                content=b"\x89PNG image bytes",
+            )
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            photo = await _download_photo(client, "https://images.example/art.png")
+
+        self.assertIsInstance(photo, InputFile)
+        self.assertEqual(photo.filename, "art.png")
+
+    async def test_rejects_non_image_and_oversized_downloads(self):
+        def handler(request):
+            if request.url.path == "/large":
+                return httpx.Response(
+                    200,
+                    headers={
+                        "content-type": "image/jpeg",
+                        "content-length": str(MAX_IMAGE_BYTES + 1),
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                content=b"not an image",
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(ValueError, "Unsupported image content type"):
+                await _download_photo(client, "https://images.example/page")
+            with self.assertRaisesRegex(ValueError, "upload limit"):
+                await _download_photo(client, "https://images.example/large")
+
+    async def test_failed_image_is_skipped_and_does_not_stop_later_posts(self):
+        first = _item(
+            "feed", "first", "Arknights art", "https://example.com/1.jpg",
+            "https://example.com/1", "artist",
+        )
+        second = _item(
+            "feed", "second", "Arknights art", "https://example.com/2.jpg",
+            "https://example.com/2", "artist",
+        )
+        config = SimpleNamespace(database_path=Path("bot.sqlite3"), channel="@channel")
+        bot = SimpleNamespace(send_photo=AsyncMock())
+        application = SimpleNamespace(bot_data={"config": config}, bot=bot)
+        upload = InputFile(b"image bytes", filename="art.jpg")
+
+        with (
+            patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
+            patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._choose_items", return_value=[first, second]),
+            patch(
+                "bot._download_photo",
+                new_callable=AsyncMock,
+                side_effect=[ValueError("not downloadable"), upload],
+            ),
+            patch("bot._record_sent_batch") as record_sent,
+            patch("bot.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await _post_art_batch(application)
+
+        bot.send_photo.assert_awaited_once()
+        self.assertEqual(bot.send_photo.await_args.kwargs["photo"], upload)
+        record_sent.assert_called_once_with(config.database_path, [second.key])
+
+    async def test_multiple_arts_are_sent_in_one_media_group(self):
+        items = [
+            _item(
+                "feed", str(index), "Arknights art",
+                f"https://example.com/{index}.jpg",
+                f"https://example.com/{index}", "artist",
+            )
+            for index in range(2)
+        ]
+        config = SimpleNamespace(database_path=Path("bot.sqlite3"), channel="@channel")
+        bot = SimpleNamespace(
+            send_photo=AsyncMock(),
+            send_media_group=AsyncMock(),
+        )
+        application = SimpleNamespace(bot_data={"config": config}, bot=bot)
+        photos = [
+            InputFile(f"image {index}".encode(), filename=f"{index}.jpg")
+            for index in range(2)
+        ]
+
+        with (
+            patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
+            patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._choose_items", return_value=items),
+            patch("bot._download_photo", new_callable=AsyncMock, side_effect=photos),
+            patch("bot._record_sent_batch") as record_sent,
+        ):
+            await _post_art_batch(application)
+
+        bot.send_photo.assert_not_awaited()
+        bot.send_media_group.assert_awaited_once()
+        media = bot.send_media_group.await_args.kwargs["media"]
+        self.assertEqual(len(media), 2)
+        self.assertEqual([entry.caption for entry in media], [_caption(item) for item in items])
+        record_sent.assert_called_once_with(config.database_path, [item.key for item in items])
 
 
 if __name__ == "__main__":

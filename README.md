@@ -3,13 +3,16 @@
 Telegram bot that checks configured art sources immediately at startup and
 then once per hour. On startup it publishes up to 10 of the newest available
 Arknights images; later runs randomly choose among enabled sources with
-eligible items. Posts are spaced two seconds apart and tracked in SQLite.
+eligible items. Multiple images from a run are sent together as one Telegram
+album, and sent items are tracked in SQLite.
 
 ## Supported sources
 
 - **Safebooru** — public DAPI; only posts rated `safe` are considered. Artist
   attribution is included when the post provides an artist tag. Its XML DAPI
   response is parsed directly, and results are sorted by newest post ID.
+- **Yande.re** — public JSON API; only safe-rated Arknights posts are considered.
+  Some entries link to an original Pixiv page, but this is not direct Pixiv search.
 - **Reddit** — official Data API using OAuth app credentials; search is limited
   to the configured subreddits.
 - **Pinterest** — official API v5 pin search; requires an access token with
@@ -25,22 +28,25 @@ developer terms. The bot makes no attempt to bypass access controls or limits.
 
 ## Reposting and content filters
 
-Use only artwork for which you have permission to republish. `REPOST_ALLOWED_SOURCES`
-allows every matching work from a source, but must only be set when that
-source's terms explicitly permit broad image republication. Valid values:
-`safebooru`, `reddit`, `pinterest`, `x`, `feed`. Do not assume that a publicly
-accessible API or user-uploaded image grants this permission.
+`REPOST_ALLOWED_SOURCES` controls source-wide reposting. Set it to `all` to
+allow every connected source, or list selected sources:
+`safebooru`, `yandere`, `reddit`, `pinterest`, `x`, `feed`. This setting
+assumes the operator has secured permission to republish those works; public
+API access alone does not grant those rights.
 
-The bot does not use a per-artist allowlist. If a source is not explicitly
-enabled in `REPOST_ALLOWED_SOURCES`, its images are skipped.
+The bot does not use a per-artist allowlist. A source is skipped unless it is
+listed explicitly or the setting is `all`.
 
 Known adult/NSFW flags, Safebooru ratings other than `safe`, and common NSFW
 keywords are filtered out. This relies on platform metadata and text; it cannot
 visually classify an image or correct missing/incorrect source labels. Review
 each source's output and use only sources with suitable content.
 
-Every post includes its source link and creator attribution. Telegram must be
-able to fetch the image URL directly.
+Every post includes its source link and creator attribution. The bot host must
+be able to download the image URL. It then uploads the image to Telegram
+(maximum 10 MB per image); broken or unsupported image URLs are skipped without
+interrupting the rest of the batch. Images are buffered in memory only, not
+written to disk, and the buffers are released after the upload finishes.
 
 ## Setup
 
@@ -56,20 +62,21 @@ able to fetch the image URL directly.
 
 3. Copy `.env.example` to `.env` for reference. The application reads
    environment variables directly and does not load `.env` automatically.
-   Export the Telegram values. Safebooru is enabled by default, so no extra
-   source variable is needed for startup:
+   Export the Telegram values. Safebooru and Yande.re are enabled by default,
+   so no extra source variable is needed for startup:
 
    ```sh
    export TELEGRAM_BOT_TOKEN="..."
    export TELEGRAM_CHANNEL="@your_public_channel"
-   # Set only when the feed's terms explicitly allow reposting all its images:
-   export REPOST_ALLOWED_SOURCES="feed"
+   # Operator confirms permission to repost from every connected source:
+   export REPOST_ALLOWED_SOURCES="all"
    python bot.py
    ```
 
-   Without a source-wide permission setting the bot runs but skips all images
-   rather than assuming permission. To disable Safebooru, set
-   `SAFEBOORU_ENABLED=false` and configure another source.
+   For specific sources instead of all, set a comma-separated list such as
+   `REPOST_ALLOWED_SOURCES="safebooru,yandere"`. To disable Safebooru, set
+   `SAFEBOORU_ENABLED=false` and `YANDERE_ENABLED=false`, then configure
+   another source.
 
    For other sources, set their credentials and options from `.env.example`.
    Reddit requires both OAuth app credentials and `REDDIT_SUBREDDITS`.
