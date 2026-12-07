@@ -3,58 +3,123 @@ import calendar
 import hashlib
 import logging
 import os
+import random
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import feedparser
+import httpx
 from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
 POST_INTERVAL_SECONDS = 60 * 60
+NSFW_TERMS = re.compile(r"\b(?:nsfw|adult|explicit|hentai|porn|nude|nudity|r18|ecchi)\b", re.I)
 
 
 @dataclass(frozen=True)
 class Config:
     token: str
     channel: str
-    feed_url: str
     database_path: Path
+    repost_allowlist: frozenset[str]
+    feed_url: str | None
+    safebooru_enabled: bool
+    reddit_client_id: str | None
+    reddit_client_secret: str | None
+    reddit_subreddits: tuple[str, ...]
+    reddit_user_agent: str
+    pinterest_access_token: str | None
+    x_bearer_token: str | None
 
     @classmethod
     def from_env(cls) -> "Config":
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         channel = os.environ.get("TELEGRAM_CHANNEL", "").strip()
-        feed_url = os.environ.get("ART_FEED_URL", "").strip()
-        database_path = Path(os.environ.get("DATABASE_PATH", "bot.sqlite3"))
-
-        missing = [
-            name
-            for name, value in (
-                ("TELEGRAM_BOT_TOKEN", token),
-                ("TELEGRAM_CHANNEL", channel),
-                ("ART_FEED_URL", feed_url),
-            )
-            if not value
-        ]
-        if missing:
+        if not token or not channel:
+            missing = [
+                name
+                for name, value in (
+                    ("TELEGRAM_BOT_TOKEN", token),
+                    ("TELEGRAM_CHANNEL", channel),
+                )
+                if not value
+            ]
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
-        if urlsplit(feed_url).scheme not in {"http", "https"}:
+
+        feed_url = os.environ.get("ART_FEED_URL", "").strip() or None
+        if feed_url and not _is_http_url(feed_url):
             raise ValueError("ART_FEED_URL must be an http or https URL")
 
-        return cls(token, channel, feed_url, database_path)
+        reddit_client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip() or None
+        reddit_client_secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip() or None
+        reddit_subreddits = tuple(
+            re.sub(r"^r/", "", name.strip(), flags=re.IGNORECASE)
+            for name in os.environ.get("REDDIT_SUBREDDITS", "").split(",")
+            if name.strip()
+        )
+        if any(not re.fullmatch(r"[A-Za-z0-9_]{2,21}", name) for name in reddit_subreddits):
+            raise ValueError("REDDIT_SUBREDDITS must contain comma-separated subreddit names")
+        if bool(reddit_client_id) != bool(reddit_client_secret):
+            raise ValueError("Set both REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET")
+        if reddit_subreddits and not (reddit_client_id and reddit_client_secret):
+            raise ValueError("REDDIT_SUBREDDITS requires Reddit API credentials")
+        if (reddit_client_id or reddit_client_secret) and not reddit_subreddits:
+            raise ValueError("Set REDDIT_SUBREDDITS when configuring Reddit API credentials")
+
+        pinterest_access_token = os.environ.get("PINTEREST_ACCESS_TOKEN", "").strip() or None
+        x_bearer_token = os.environ.get("X_BEARER_TOKEN", "").strip() or None
+        safebooru_enabled = os.environ.get("SAFEBOORU_ENABLED", "false").strip().casefold() in {
+            "1", "true", "yes", "on",
+        }
+        sources_configured = any(
+            (feed_url, safebooru_enabled, reddit_subreddits, pinterest_access_token, x_bearer_token)
+        )
+        if not sources_configured:
+            raise ValueError(
+                "Configure at least one source: ART_FEED_URL, SAFEBOORU_ENABLED, "
+                "REDDIT_SUBREDDITS, PINTEREST_ACCESS_TOKEN, or X_BEARER_TOKEN"
+            )
+
+        allowlist = frozenset(
+            entry.strip().casefold()
+            for entry in os.environ.get("REPOST_ALLOWLIST", "").split(",")
+            if entry.strip()
+        )
+        if not allowlist:
+            logger.warning("REPOST_ALLOWLIST is empty; no artwork will pass the repost permission check")
+
+        return cls(
+            token=token,
+            channel=channel,
+            database_path=Path(os.environ.get("DATABASE_PATH", "bot.sqlite3")),
+            repost_allowlist=allowlist,
+            feed_url=feed_url,
+            safebooru_enabled=safebooru_enabled,
+            reddit_client_id=reddit_client_id,
+            reddit_client_secret=reddit_client_secret,
+            reddit_subreddits=reddit_subreddits,
+            reddit_user_agent=os.environ.get(
+                "REDDIT_USER_AGENT", "ArkaArtTG/1.0 (hourly art channel bot)"
+            ).strip(),
+            pinterest_access_token=pinterest_access_token,
+            x_bearer_token=x_bearer_token,
+        )
 
 
 @dataclass(frozen=True)
 class FeedItem:
     key: str
+    source: str
     title: str
     image_url: str
     source_url: str
-    author: str
-    published: float
+    creator: str
+    nsfw: bool
 
 
 def _is_http_url(value: str) -> bool:
@@ -62,24 +127,33 @@ def _is_http_url(value: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def _image_url(entry: feedparser.FeedParserDict) -> str | None:
-    for media in entry.get("media_content", []):
-        url = media.get("url", "")
-        media_type = media.get("type", "")
-        if url and _is_http_url(url) and (media_type.startswith("image/") or media.get("medium") == "image"):
-            return url
+def _item(
+    source: str,
+    item_id: str,
+    title: str,
+    image_url: str,
+    source_url: str,
+    creator: str,
+    *,
+    nsfw: bool = False,
+    searchable_text: str = "",
+) -> FeedItem | None:
+    title = title.strip()
+    creator = creator.strip().lstrip("@")
+    if "arknights" not in f"{title} {searchable_text}".casefold():
+        return None
+    if nsfw or NSFW_TERMS.search(f"{title} {searchable_text}"):
+        return None
+    if not creator or not _is_http_url(image_url) or not _is_http_url(source_url):
+        return None
 
-    for media in entry.get("media_thumbnail", []):
-        url = media.get("url", "")
-        if url and _is_http_url(url):
-            return url
+    unique_id = item_id.strip() or source_url
+    key = hashlib.sha256(f"{source}:{unique_id}".encode("utf-8")).hexdigest()
+    return FeedItem(key, source, title or "Arknights art", image_url, source_url, creator, False)
 
-    for link in entry.get("links", []):
-        url = link.get("href", "")
-        if link.get("rel") == "enclosure" and link.get("type", "").startswith("image/") and _is_http_url(url):
-            return url
 
-    return None
+def _is_repost_permitted(item: FeedItem, config: Config) -> bool:
+    return f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
 
 
 def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
@@ -88,88 +162,343 @@ def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
         str(tag.get("term", "")) + " " + str(tag.get("label", ""))
         for tag in entry.get("tags", [])
     )
-    searchable_text = f"{title} {tags} {entry.get('summary', '')}".casefold()
-    if "arknights" not in searchable_text:
+    summary = str(entry.get("summary", ""))
+    searchable_text = f"{tags} {summary}"
+    if NSFW_TERMS.search(f"{title} {searchable_text}"):
         return None
 
-    image_url = _image_url(entry)
-    if image_url is None:
-        return None
+    image_url = ""
+    for media in entry.get("media_content", []):
+        url = str(media.get("url", ""))
+        media_type = str(media.get("type", ""))
+        if url and _is_http_url(url) and (
+            media_type.startswith("image/") or media.get("medium") == "image"
+        ):
+            image_url = url
+            break
+    if not image_url:
+        for media in entry.get("media_thumbnail", []):
+            url = str(media.get("url", ""))
+            if url and _is_http_url(url):
+                image_url = url
+                break
+    if not image_url:
+        for link in entry.get("links", []):
+            url = str(link.get("href", ""))
+            if (
+                link.get("rel") == "enclosure"
+                and str(link.get("type", "")).startswith("image/")
+                and _is_http_url(url)
+            ):
+                image_url = url
+                break
 
-    source_url = str(entry.get("link", "")).strip()
-    if not _is_http_url(source_url):
-        return None
-
-    key_source = str(entry.get("id", "")).strip() or source_url
-    key = hashlib.sha256(key_source.encode("utf-8")).hexdigest()
-    published = entry.get("published_parsed") or entry.get("updated_parsed")
-    timestamp = float(calendar.timegm(published)) if published is not None else time.time()
-    return FeedItem(
-        key=key,
-        title=title or "Arknights art",
-        image_url=image_url,
-        source_url=source_url,
-        author=str(entry.get("author", "")).strip(),
-        published=timestamp,
+    return _item(
+        "feed",
+        str(entry.get("id", "")),
+        title,
+        image_url,
+        str(entry.get("link", "")),
+        str(entry.get("author", "")),
+        searchable_text=searchable_text,
     )
 
 
-def _unseen_items(config: Config) -> list[FeedItem]:
-    feed = feedparser.parse(config.feed_url)
+def _booru_item(post: dict[str, Any]) -> FeedItem | None:
+    rating = str(post.get("rating", "")).casefold()
+    if rating != "s":
+        return None
+    tags = str(post.get("tags", ""))
+    artist_tag = next((tag for tag in tags.split() if tag.casefold().startswith("artist:")), "")
+    creator = artist_tag.removeprefix("artist:")
+    image_url = str(post.get("file_url", ""))
+    if not image_url and post.get("base_url") and post.get("image"):
+        image_url = (
+            f"{str(post['base_url']).rstrip('/')}/"
+            f"{str(post.get('directory', '')).strip('/')}/{str(post['image']).lstrip('/')}"
+        )
+    post_id = str(post.get("id", ""))
+    return _item(
+        "safebooru",
+        post_id,
+        f"Arknights art: {creator}",
+        image_url,
+        f"https://safebooru.org/index.php?page=post&s=view&id={post_id}",
+        creator,
+        searchable_text=tags,
+    )
+
+
+def _reddit_item(post: dict[str, Any]) -> FeedItem | None:
+    if post.get("over_18") is True or post.get("is_gallery") or post.get("is_video"):
+        return None
+    image_url = str(post.get("url_overridden_by_dest", ""))
+    if not re.search(r"\.(?:jpe?g|png|webp)(?:$|\?)", image_url, re.I):
+        previews = post.get("preview", {}).get("images", [])
+        if previews:
+            image_url = str(
+                previews[0].get("source", {}).get("url", "")
+            ).replace("&amp;", "&")
+
+    permalink = str(post.get("permalink", ""))
+    source_url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
+    return _item(
+        "reddit",
+        str(post.get("id", "")),
+        str(post.get("title", "")),
+        image_url,
+        source_url,
+        str(post.get("author", "")),
+        searchable_text=f"{post.get('selftext', '')} {post.get('subreddit', '')}",
+    )
+
+
+def _x_items(response: dict[str, Any]) -> list[FeedItem]:
+    users = {
+        str(user.get("id", "")): str(user.get("username", ""))
+        for user in response.get("includes", {}).get("users", [])
+    }
+    media_by_key = {
+        str(media.get("media_key", "")): media
+        for media in response.get("includes", {}).get("media", [])
+    }
+    items = []
+    for post in response.get("data", []):
+        if post.get("possibly_sensitive") is True:
+            continue
+        username = users.get(str(post.get("author_id", "")), "")
+        post_id = str(post.get("id", ""))
+        for media_key in post.get("attachments", {}).get("media_keys", []):
+            media = media_by_key.get(str(media_key), {})
+            if media.get("type") != "photo":
+                continue
+            item = _item(
+                "x",
+                post_id,
+                str(post.get("text", "")),
+                str(media.get("url", media.get("preview_image_url", ""))),
+                f"https://x.com/{username}/status/{post_id}",
+                username,
+                searchable_text=str(post.get("text", "")),
+            )
+            if item:
+                items.append(item)
+                break
+    return items
+
+
+def _pinterest_items(response: dict[str, Any]) -> list[FeedItem]:
+    items = []
+    for pin in response.get("items", []):
+        images = pin.get("media", {}).get("images", pin.get("images", {}))
+        image_url = ""
+        if isinstance(images, dict):
+            image_url = next(
+                (
+                    str(image.get("url", ""))
+                    for image in images.values()
+                    if isinstance(image, dict) and image.get("url")
+                ),
+                "",
+            )
+        owner = pin.get("board_owner", "")
+        creator = str(owner.get("id", owner.get("username", ""))) if isinstance(owner, dict) else str(owner)
+        pin_id = str(pin.get("id", ""))
+        searchable_text = " ".join(
+            str(pin.get(field, ""))
+            for field in ("title", "description", "alt_text")
+        )
+        item = _item(
+            "pinterest",
+            pin_id,
+            str(pin.get("title", "")),
+            image_url,
+            f"https://www.pinterest.com/pin/{pin_id}/",
+            creator,
+            nsfw=pin.get("is_nsfw") is True or pin.get("sensitive") is True,
+            searchable_text=searchable_text,
+        )
+        if item:
+            items.append(item)
+    return items
+
+
+async def _fetch_feed(client: httpx.AsyncClient, feed_url: str) -> list[FeedItem]:
+    response = await client.get(feed_url)
+    response.raise_for_status()
+    feed = feedparser.parse(response.content)
     if feed.bozo and not feed.entries:
         raise ValueError(f"Could not parse art feed: {feed.bozo_exception}")
+    return [item for entry in feed.entries if (item := _feed_item(entry)) is not None]
 
-    with sqlite3.connect(config.database_path) as connection:
+
+async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
+    response = await client.get(
+        "https://safebooru.org/index.php",
+        params={"page": "dapi", "s": "post", "q": "index", "json": "1",
+                "limit": "100", "tags": "arknights rating:s"},
+    )
+    response.raise_for_status()
+    posts = response.json()
+    if not isinstance(posts, list):
+        raise ValueError("Safebooru returned an unexpected response")
+    return [item for post in posts if isinstance(post, dict) and (item := _booru_item(post))]
+
+
+async def _fetch_reddit(client: httpx.AsyncClient, config: Config) -> list[FeedItem]:
+    if not config.reddit_client_id or not config.reddit_client_secret:
+        raise ValueError("Reddit API credentials are required when Reddit is enabled")
+    auth_client = httpx.AsyncClient(
+        auth=(config.reddit_client_id, config.reddit_client_secret),
+        headers={"User-Agent": config.reddit_user_agent},
+        timeout=20,
+    )
+    async with auth_client:
+        token_response = await auth_client.post(
+            "https://www.reddit.com/api/v1/access_token",
+            data={"grant_type": "client_credentials"},
+        )
+        token_response.raise_for_status()
+        access_token = token_response.json().get("access_token")
+    if not access_token:
+        raise ValueError("Reddit OAuth response did not contain an access token")
+
+    items = []
+    headers = {"Authorization": f"Bearer {access_token}", "User-Agent": config.reddit_user_agent}
+    for subreddit in config.reddit_subreddits:
+        response = await client.get(
+            f"https://oauth.reddit.com/r/{subreddit}/search",
+            headers=headers,
+            params={"q": "Arknights", "restrict_sr": "on", "sort": "new", "limit": "100"},
+        )
+        response.raise_for_status()
+        children = response.json().get("data", {}).get("children", [])
+        items.extend(
+            item
+            for child in children
+            if isinstance((item := _reddit_item(child.get("data", {}))), FeedItem)
+        )
+    return items
+
+
+async def _fetch_x(client: httpx.AsyncClient, bearer_token: str) -> list[FeedItem]:
+    response = await client.get(
+        "https://api.x.com/2/tweets/search/recent",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+        params={
+            "query": "Arknights has:images -is:retweet -is:reply",
+            "max_results": "100",
+            "expansions": "attachments.media_keys,author_id",
+            "media.fields": "url,preview_image_url,type",
+            "tweet.fields": "possibly_sensitive",
+            "user.fields": "username",
+        },
+    )
+    response.raise_for_status()
+    return _x_items(response.json())
+
+
+async def _fetch_pinterest(client: httpx.AsyncClient, access_token: str) -> list[FeedItem]:
+    response = await client.get(
+        "https://api.pinterest.com/v5/search/pins",
+        headers={"Authorization": f"Bearer {access_token}"},
+        params={"query": "Arknights", "page_size": "100"},
+    )
+    response.raise_for_status()
+    return _pinterest_items(response.json())
+
+
+async def _collect_candidates(config: Config) -> dict[str, list[FeedItem]]:
+    tasks: dict[str, Any] = {}
+    async with httpx.AsyncClient(
+        timeout=25,
+        headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
+        follow_redirects=True,
+    ) as client:
+        if config.feed_url:
+            tasks["feed"] = _fetch_feed(client, config.feed_url)
+        if config.safebooru_enabled:
+            tasks["safebooru"] = _fetch_safebooru(client)
+        if config.reddit_subreddits:
+            tasks["reddit"] = _fetch_reddit(client, config)
+        if config.pinterest_access_token:
+            tasks["pinterest"] = _fetch_pinterest(client, config.pinterest_access_token)
+        if config.x_bearer_token:
+            tasks["x"] = _fetch_x(client, config.x_bearer_token)
+        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    candidates: dict[str, list[FeedItem]] = {}
+    for source, result in zip(tasks, results):
+        if isinstance(result, Exception):
+            logger.error("Could not fetch candidates from %s: %s", source, result)
+            continue
+        candidates[source] = [
+            item for item in result
+            if _is_repost_permitted(item, config)
+        ]
+    return candidates
+
+
+def _load_sent_keys(database_path: Path) -> set[str]:
+    with sqlite3.connect(database_path) as connection:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS sent_items "
             "(item_key TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
-        sent = {row[0] for row in connection.execute("SELECT item_key FROM sent_items")}
+        return {row[0] for row in connection.execute("SELECT item_key FROM sent_items")}
 
-    items = [
-        item
-        for entry in feed.entries
-        if (item := _feed_item(entry)) is not None and item.key not in sent
-    ]
-    return sorted(items, key=lambda item: item.published)
+
+def _record_sent(database_path: Path, key: str) -> None:
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("INSERT INTO sent_items (item_key) VALUES (?)", (key,))
 
 
 def _caption(item: FeedItem) -> str:
-    attribution = f"\nArtist: {item.author}" if item.author else ""
-    caption = f"{item.title}{attribution}\nSource: {item.source_url}"
+    caption = f"{item.title}\nArtist: {item.creator}\nSource: {item.source_url}"
     return caption[:1024]
+
+
+def _choose_item(
+    candidates: dict[str, list[FeedItem]],
+    sent: set[str],
+) -> FeedItem | None:
+    ready = {
+        source: [item for item in items if item.key not in sent]
+        for source, items in candidates.items()
+    }
+    ready = {source: items for source, items in ready.items() if items}
+    if not ready:
+        return None
+    source = random.choice(sorted(ready))
+    return random.choice(ready[source])
 
 
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.application.bot_data["config"]
-    items = await asyncio.to_thread(_unseen_items, config)
-    if not items:
-        logger.info("No new Arknights art found in the configured feed")
+    candidates = await _collect_candidates(config)
+    sent = await asyncio.to_thread(_load_sent_keys, config.database_path)
+    item = _choose_item(candidates, sent)
+    if item is None:
+        logger.info("No new permitted, safe Arknights art found in enabled sources")
         return
 
-    item = items[0]
     await context.bot.send_photo(
         chat_id=config.channel,
         photo=item.image_url,
         caption=_caption(item),
     )
-    with sqlite3.connect(config.database_path) as connection:
-        connection.execute(
-            "INSERT INTO sent_items (item_key) VALUES (?)",
-            (item.key,),
-        )
-    logger.info("Published feed item %s", item.key)
+    await asyncio.to_thread(_record_sent, config.database_path, item.key)
+    logger.info("Published an item from %s (%s)", item.source, item.key)
 
 
 async def post_on_startup(application: Application) -> None:
-    config: Config = application.bot_data["config"]
     application.job_queue.run_repeating(
         post_next_art,
         interval=POST_INTERVAL_SECONDS,
         first=0,
         name="hourly-art-post",
     )
-    logger.info("Hourly art posting scheduled for %s", config.channel)
+    logger.info("Hourly art posting scheduled")
 
 
 def main() -> None:
@@ -178,6 +507,11 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     config = Config.from_env()
+    if os.environ.get("PIXIV_ENABLED", "").strip().casefold() in {"1", "true", "yes", "on"}:
+        logger.warning(
+            "Pixiv search is not enabled: configure an authorized official RSS feed "
+            "as ART_FEED_URL instead; unofficial scraping is not supported"
+        )
     application = Application.builder().token(config.token).post_init(post_on_startup).build()
     application.bot_data["config"] = config
     application.run_polling()
