@@ -1,8 +1,9 @@
 import feedparser
 import os
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bot import (
     Config,
@@ -14,8 +15,10 @@ from bot import (
     _is_repost_permitted,
     _item,
     _pinterest_items,
+    _published_timestamp,
     _reddit_item,
     _x_items,
+    post_on_startup,
 )
 
 
@@ -37,6 +40,7 @@ class SourceItemTests(unittest.TestCase):
             channel="@channel",
             database_path=Path("bot.sqlite3"),
             repost_allowlist=allowlist,
+            repost_allowed_sources=frozenset(),
             feed_url=None,
             safebooru_enabled=False,
             reddit_client_id=None,
@@ -157,6 +161,43 @@ class SourceItemTests(unittest.TestCase):
         self.assertTrue(_is_repost_permitted(item, self.make_config(frozenset({"reddit:artist"}))))
         self.assertFalse(_is_repost_permitted(item, self.make_config(frozenset())))
 
+    def test_source_wide_repost_permission_requires_explicit_source_setting(self):
+        item = _item(
+            "feed", "post1", "Arknights art", "https://example.com/art.jpg",
+            "https://example.com/post1", "artist",
+        )
+        self.assertIsNotNone(item)
+        config = self.make_config(frozenset())
+        self.assertFalse(_is_repost_permitted(item, config))
+        permitted_config = Config(
+            **{
+                **config.__dict__,
+                "repost_allowed_sources": frozenset({"feed"}),
+            }
+        )
+        self.assertTrue(_is_repost_permitted(item, permitted_config))
+
+    def test_config_parses_source_wide_repost_permission(self):
+        environ = {
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHANNEL": "@channel",
+            "REPOST_ALLOWED_SOURCES": "feed, reddit",
+        }
+        with patch.dict(os.environ, environ, clear=True):
+            config = Config.from_env()
+
+        self.assertEqual(config.repost_allowed_sources, frozenset({"feed", "reddit"}))
+
+    def test_config_rejects_unknown_repost_source(self):
+        environ = {
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHANNEL": "@channel",
+            "REPOST_ALLOWED_SOURCES": "pixiv",
+        }
+        with patch.dict(os.environ, environ, clear=True):
+            with self.assertRaisesRegex(ValueError, "Unknown REPOST_ALLOWED_SOURCES"):
+                Config.from_env()
+
     def test_config_parses_reddit_subreddit_prefixes(self):
         environ = {
             "TELEGRAM_BOT_TOKEN": "token",
@@ -244,6 +285,52 @@ class SourceItemTests(unittest.TestCase):
             selected = _choose_items({"reddit": items}, {items[0].key})
 
         self.assertEqual(len(selected), 2)
+
+    def test_startup_selection_sorts_newest_first_and_skips_sent_items(self):
+        older = _item(
+            "feed", "old", "Arknights art", "https://example.com/old.jpg",
+            "https://example.com/old", "artist", published=100,
+        )
+        newer = _item(
+            "feed", "new", "Arknights art", "https://example.com/new.jpg",
+            "https://example.com/new", "artist", published=200,
+        )
+        newest = _item(
+            "reddit", "newest", "Arknights art", "https://example.com/newest.jpg",
+            "https://example.com/newest", "artist", published=300,
+        )
+
+        selected = _choose_items(
+            {"feed": [older, newer], "reddit": [newest]},
+            {newer.key},
+            newest_first=True,
+        )
+
+        self.assertEqual(selected, [newest, older])
+
+    def test_parses_iso_timestamps_and_leaves_unknown_dates_oldest(self):
+        self.assertEqual(
+            _published_timestamp("2026-12-07T10:00:00Z"),
+            1796637600.0,
+        )
+        self.assertEqual(_published_timestamp("not a date"), 0.0)
+
+
+class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publishes_latest_items_during_startup_before_hourly_schedule(self):
+        application = SimpleNamespace(
+            job_queue=SimpleNamespace(run_repeating=Mock()),
+            bot_data={},
+        )
+        with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
+            await post_on_startup(application)
+
+        application.job_queue.run_repeating.assert_called_once()
+        self.assertEqual(
+            application.job_queue.run_repeating.call_args.kwargs["first"],
+            60 * 60,
+        )
+        post_batch.assert_awaited_once_with(application, newest_first=True)
 
 
 if __name__ == "__main__":

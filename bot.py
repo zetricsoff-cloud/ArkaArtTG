@@ -8,12 +8,14 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import feedparser
 import httpx
+from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,7 @@ class Config:
     channel: str
     database_path: Path
     repost_allowlist: frozenset[str]
+    repost_allowed_sources: frozenset[str]
     feed_url: str | None
     safebooru_enabled: bool
     reddit_client_id: str | None
@@ -92,14 +95,29 @@ class Config:
             for entry in os.environ.get("REPOST_ALLOWLIST", "").split(",")
             if entry.strip()
         )
-        if not allowlist:
-            logger.warning("REPOST_ALLOWLIST is empty; no artwork will pass the repost permission check")
+        allowed_sources = frozenset(
+            entry.strip().casefold()
+            for entry in os.environ.get("REPOST_ALLOWED_SOURCES", "").split(",")
+            if entry.strip()
+        )
+        valid_sources = {"safebooru", "reddit", "pinterest", "x", "feed"}
+        invalid_sources = allowed_sources - valid_sources
+        if invalid_sources:
+            raise ValueError(
+                "Unknown REPOST_ALLOWED_SOURCES: " + ", ".join(sorted(invalid_sources))
+            )
+        if not allowlist and not allowed_sources:
+            logger.warning(
+                "No repost permissions configured; set REPOST_ALLOWLIST or "
+                "REPOST_ALLOWED_SOURCES for sources that explicitly permit reposting"
+            )
 
         return cls(
             token=token,
             channel=channel,
             database_path=Path(os.environ.get("DATABASE_PATH", "bot.sqlite3")),
             repost_allowlist=allowlist,
+            repost_allowed_sources=allowed_sources,
             feed_url=feed_url,
             safebooru_enabled=safebooru_enabled,
             reddit_client_id=reddit_client_id,
@@ -122,6 +140,7 @@ class FeedItem:
     source_url: str
     creator: str
     nsfw: bool
+    published: float
 
 
 def _is_http_url(value: str) -> bool:
@@ -139,6 +158,7 @@ def _item(
     *,
     nsfw: bool = False,
     searchable_text: str = "",
+    published: float = 0.0,
 ) -> FeedItem | None:
     title = title.strip()
     creator = creator.strip().lstrip("@")
@@ -151,11 +171,33 @@ def _item(
 
     unique_id = item_id.strip() or source_url
     key = hashlib.sha256(f"{source}:{unique_id}".encode("utf-8")).hexdigest()
-    return FeedItem(key, source, title or "Arknights art", image_url, source_url, creator, False)
+    return FeedItem(
+        key, source, title or "Arknights art", image_url, source_url, creator, False, published
+    )
+
+
+def _published_timestamp(value: Any) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, time.struct_time):
+        return float(calendar.timegm(value))
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        try:
+            published = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        return published.timestamp()
 
 
 def _is_repost_permitted(item: FeedItem, config: Config) -> bool:
-    return f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
+    return (
+        item.source.casefold() in config.repost_allowed_sources
+        or f"{item.source}:{item.creator}".casefold() in config.repost_allowlist
+    )
 
 
 def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
@@ -203,6 +245,9 @@ def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
         str(entry.get("link", "")),
         str(entry.get("author", "")),
         searchable_text=searchable_text,
+        published=_published_timestamp(
+            entry.get("published_parsed") or entry.get("updated_parsed")
+        ),
     )
 
 
@@ -228,6 +273,7 @@ def _booru_item(post: dict[str, Any]) -> FeedItem | None:
         f"https://safebooru.org/index.php?page=post&s=view&id={post_id}",
         creator,
         searchable_text=tags,
+        published=_published_timestamp(post.get("created_at")),
     )
 
 
@@ -252,6 +298,7 @@ def _reddit_item(post: dict[str, Any]) -> FeedItem | None:
         source_url,
         str(post.get("author", "")),
         searchable_text=f"{post.get('selftext', '')} {post.get('subreddit', '')}",
+        published=_published_timestamp(post.get("created_utc")),
     )
 
 
@@ -282,6 +329,7 @@ def _x_items(response: dict[str, Any]) -> list[FeedItem]:
                 f"https://x.com/{username}/status/{post_id}",
                 username,
                 searchable_text=str(post.get("text", "")),
+                published=_published_timestamp(post.get("created_at")),
             )
             if item:
                 items.append(item)
@@ -319,6 +367,7 @@ def _pinterest_items(response: dict[str, Any]) -> list[FeedItem]:
             creator,
             nsfw=pin.get("is_nsfw") is True or pin.get("sensitive") is True,
             searchable_text=searchable_text,
+            published=_published_timestamp(pin.get("created_at")),
         )
         if item:
             items.append(item)
@@ -338,7 +387,7 @@ async def _fetch_safebooru(client: httpx.AsyncClient) -> list[FeedItem]:
     response = await client.get(
         "https://safebooru.org/index.php",
         params={"page": "dapi", "s": "post", "q": "index", "json": "1",
-                "limit": "100", "tags": "arknights rating:s"},
+                "limit": "100", "tags": "arknights rating:s order:date"},
     )
     response.raise_for_status()
     posts = response.json()
@@ -392,7 +441,7 @@ async def _fetch_x(client: httpx.AsyncClient, bearer_token: str) -> list[FeedIte
             "max_results": "100",
             "expansions": "attachments.media_keys,author_id",
             "media.fields": "url,preview_image_url,type",
-            "tweet.fields": "possibly_sensitive",
+            "tweet.fields": "possibly_sensitive,created_at",
             "user.fields": "username",
         },
     )
@@ -479,7 +528,17 @@ def _choose_items(
     candidates: dict[str, list[FeedItem]],
     sent: set[str],
     limit: int = MAX_POSTS_PER_RUN,
+    newest_first: bool = False,
 ) -> list[FeedItem]:
+    if newest_first:
+        unsent_items = [
+            item
+            for items in candidates.values()
+            for item in items
+            if item.key not in sent
+        ]
+        return sorted(unsent_items, key=lambda item: item.published, reverse=True)[:limit]
+
     selected = []
     selected_keys = set(sent)
     while len(selected) < limit:
@@ -491,17 +550,17 @@ def _choose_items(
     return selected
 
 
-async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
-    config: Config = context.application.bot_data["config"]
+async def _post_art_batch(application: Application, *, newest_first: bool = False) -> None:
+    config: Config = application.bot_data["config"]
     candidates = await _collect_candidates(config)
     sent = await asyncio.to_thread(_load_sent_keys, config.database_path)
-    items = _choose_items(candidates, sent)
+    items = _choose_items(candidates, sent, newest_first=newest_first)
     if not items:
         logger.info("No new permitted, safe Arknights art found in enabled sources")
         return
 
     for index, item in enumerate(items):
-        await context.bot.send_photo(
+        await application.bot.send_photo(
             chat_id=config.channel,
             photo=item.image_url,
             caption=_caption(item),
@@ -513,13 +572,22 @@ async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.sleep(POST_SPACING_SECONDS)
 
 
+async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _post_art_batch(context.application)
+
+
 async def post_on_startup(application: Application) -> None:
     application.job_queue.run_repeating(
         post_next_art,
         interval=POST_INTERVAL_SECONDS,
-        first=0,
+        first=POST_INTERVAL_SECONDS,
         name="hourly-art-post",
     )
+    logger.info("Posting latest available art immediately")
+    try:
+        await _post_art_batch(application, newest_first=True)
+    except TelegramError:
+        logger.exception("Could not publish startup art; hourly posting will continue")
     logger.info("Hourly art posting scheduled")
 
 
@@ -528,6 +596,7 @@ def main() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     config = Config.from_env()
     if os.environ.get("PIXIV_ENABLED", "").strip().casefold() in {"1", "true", "yes", "on"}:
         logger.warning(

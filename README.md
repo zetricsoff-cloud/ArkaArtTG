@@ -1,9 +1,9 @@
 # ArkaArtTG
 
-Telegram bot that checks configured art sources at startup and once per hour,
-then publishes up to 10 new Arknights images per hourly run. It randomly
-chooses among enabled sources that have eligible items, spaces posts two
-seconds apart, and tracks sent posts in SQLite.
+Telegram bot that checks configured art sources immediately at startup and
+then once per hour. On startup it publishes up to 10 of the newest available
+Arknights images; later runs randomly choose among enabled sources with
+eligible items. Posts are spaced two seconds apart and tracked in SQLite.
 
 ## Supported sources
 
@@ -24,12 +24,16 @@ developer terms. The bot makes no attempt to bypass access controls or limits.
 
 ## Reposting and content filters
 
-Use only artwork for which you have permission to republish. Add the creator
-handles/IDs you have permission for to `REPOST_ALLOWLIST`, using entries like
+Use only artwork for which you have permission to republish. `REPOST_ALLOWED_SOURCES`
+allows every matching work from a source, but must only be set when that
+source's terms explicitly permit broad image republication. Valid values:
+`safebooru`, `reddit`, `pinterest`, `x`, `feed`. Do not assume that a publicly
+accessible API or user-uploaded image grants this permission.
+
+For creator-specific permission, use `REPOST_ALLOWLIST` with entries such as
 `reddit:artistname,x:artistname,safebooru:artist_tag`. Pinterest uses the
 returned board-owner ID; RSS/Atom uses the feed author's name. Entries are
-case-insensitive. Items without a creator matching this explicit allowlist are
-skipped; a platform API being public does not grant repost rights.
+case-insensitive. If neither setting authorizes an item, the bot skips it.
 
 Known adult/NSFW flags, Safebooru ratings other than `safe`, and common NSFW
 keywords are filtered out. This relies on platform metadata and text; it cannot
@@ -59,20 +63,27 @@ able to fetch the image URL directly.
    ```sh
    export TELEGRAM_BOT_TOKEN="..."
    export TELEGRAM_CHANNEL="@your_public_channel"
-   export REPOST_ALLOWLIST="safebooru:artist_tag"
+   # Set only when the feed's terms explicitly allow reposting all its images:
+   export REPOST_ALLOWED_SOURCES="feed"
    python bot.py
    ```
 
-   Add only artists for whose work you have permission to repost to
-   `REPOST_ALLOWLIST`. Without an allowlist the bot will run, but it will skip
-   every artwork rather than assume repost permission. To disable Safebooru,
-   set `SAFEBOORU_ENABLED=false` and configure another source.
+   If the source does not grant broad repost permission, leave
+   `REPOST_ALLOWED_SOURCES` empty and add only permitted creators to
+   `REPOST_ALLOWLIST`. With no permission settings the bot runs but skips all
+   images rather than assuming permission. To disable Safebooru, set
+   `SAFEBOORU_ENABLED=false` and configure another source.
 
    For other sources, set their credentials and options from `.env.example`.
    Reddit requires both OAuth app credentials and `REDDIT_SUBREDDITS`.
    `TELEGRAM_CHANNEL` can also be a channel ID such as `-1001234567890`.
    Keep all bot and API credentials private. Set `DATABASE_PATH` to choose a
    different SQLite file location.
+
+   If a bot token is ever pasted into a chat, issue, screenshot, or log, revoke
+   it immediately with BotFather, set the newly generated token in Bothost's
+   environment variables, and restart the bot. Do not rely on deleting the
+   message; exposed tokens should be treated as compromised.
 
 If an API request fails, its error is logged and other enabled sources are
 still checked. If no new eligible item is found, the bot waits until the next
