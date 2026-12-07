@@ -1,11 +1,14 @@
 import feedparser
 import httpx
 import os
+import random
 import tempfile
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from pathlib import Path
 from datetime import datetime, timezone
+from PIL import Image, ImageDraw
 from telegram import InputFile
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,8 +16,9 @@ from bot import (
     Config,
     MAX_IMAGE_BYTES,
     MAX_MEDIA_GROUP_SIZE,
+    MAX_POSTS_PER_RUN,
+    POST_INTERVAL_SECONDS,
     YANDERE_LOOKBACK_DAYS,
-    YANDERE_POLL_INTERVAL_SECONDS,
     _booru_item,
     _caption,
     _choose_item,
@@ -24,7 +28,9 @@ from bot import (
     _fetch_yandere_last_30_days,
     _is_repost_permitted,
     _item,
+    _load_sent_keys,
     _load_sent_image_hashes,
+    _load_sent_perceptual_hashes,
     _parse_safebooru_posts,
     _pinterest_items,
     _published_timestamp,
@@ -32,12 +38,31 @@ from bot import (
     _yandere_item,
     _x_items,
     _post_art_batch,
-    _post_yandere_month,
     _publish_items,
-    post_yandere_art,
+    _perceptual_hash,
+    _is_perceptual_duplicate,
     post_next_art,
     post_on_startup,
 )
+
+
+def _image_bytes(seed: int, *, size: int = 128, image_format: str = "PNG") -> bytes:
+    generator = random.Random(seed)
+    background = tuple(generator.randint(180, 255) for _ in range(3))
+    image = Image.new("RGB", (size, size), background)
+    draw = ImageDraw.Draw(image)
+    for _ in range(14):
+        x1, y1 = generator.randrange(size), generator.randrange(size)
+        x2 = min(size - 1, x1 + generator.randrange(8, size // 2))
+        y2 = min(size - 1, y1 + generator.randrange(8, size // 2))
+        color = tuple(generator.randrange(256) for _ in range(3))
+        draw.ellipse((x1, y1, x2, y2), fill=color)
+    buffer = BytesIO()
+    if image_format == "JPEG":
+        image.save(buffer, format=image_format, quality=86)
+    else:
+        image.save(buffer, format=image_format)
+    return buffer.getvalue()
 
 
 class SourceItemTests(unittest.IsolatedAsyncioTestCase):
@@ -120,7 +145,13 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
         item = _booru_item(safe)
         self.assertIsNotNone(item)
         self.assertEqual(item.creator, "artist_one")
+        self.assertEqual(item.character_tags, ())
         self.assertEqual(item.image_url, "https://example.com/sample.jpg")
+        with_characters = _booru_item({
+            **safe,
+            "tags": "arknights amiya_(arknights) texas_the_omertosa_(arknights) artist:artist_one",
+        })
+        self.assertEqual(with_characters.character_tags, ("Amiya", "TexasTheOmertosa"))
         self.assertIsNotNone(_booru_item(questionable))
         self.assertIsNotNone(_booru_item(swimsuit))
         self.assertIsNone(_booru_item(explicit))
@@ -168,6 +199,13 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item.image_url, "https://files.yande.re/image.jpg")
         self.assertEqual(item.source_url, post["source"])
         self.assertEqual(item.creator, "artist_one")
+        self.assertEqual(
+            _yandere_item({
+                **post,
+                "tags": "arknights amiya_(arknights) exusiai_(arknights)",
+            }).character_tags,
+            ("Amiya", "Exusiai"),
+        )
         self.assertIsNotNone(_yandere_item({**post, "rating": "q"}))
         self.assertIsNone(_yandere_item({**post, "rating": "e"}))
         self.assertIsNone(
@@ -299,6 +337,19 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_is_repost_permitted(item, source_allowed))
         self.assertNotIn("Artist:", _caption(item))
 
+    def test_caption_includes_detected_character_hashtags(self):
+        item = _item(
+            "yandere",
+            "post1",
+            "Arknights art",
+            "https://example.com/art.jpg",
+            "https://example.com/post1",
+            "artist",
+            character_tags=("Amiya", "Exusiai"),
+        )
+
+        self.assertIn("#Amiya #Exusiai", _caption(item))
+
     def test_config_parses_source_wide_repost_permission(self):
         environ = {
             "TELEGRAM_BOT_TOKEN": "token",
@@ -394,7 +445,7 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selected, reddit_item)
         self.assertIsNone(_choose_item({"reddit": [reddit_item]}, {reddit_item.key}))
 
-    def test_selects_all_unique_unsent_items(self):
+    def test_selects_at_most_ten_unique_unsent_items_per_run(self):
         candidates = [
             _item(
                 "reddit", str(index), "Arknights art",
@@ -408,8 +459,9 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.random.choice", side_effect=lambda values: values[0]):
             selected = _choose_items({"reddit": items}, set())
 
-        self.assertEqual(len(selected), 15)
-        self.assertEqual(len({item.key for item in selected}), 15)
+        self.assertEqual(MAX_POSTS_PER_RUN, 10)
+        self.assertEqual(len(selected), MAX_POSTS_PER_RUN)
+        self.assertEqual(len({item.key for item in selected}), MAX_POSTS_PER_RUN)
 
     def test_selects_all_when_fewer_than_ten_new_items_exist(self):
         candidates = [
@@ -458,21 +510,14 @@ class SourceItemTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_yandere_job_polls_every_ten_minutes(self):
-        context = SimpleNamespace(application=SimpleNamespace())
-        with patch("bot._post_yandere_month", new_callable=AsyncMock) as post_yandere:
-            await post_yandere_art(context)
-
-        post_yandere.assert_awaited_once_with(context.application)
-
-    async def test_hourly_run_also_selects_newest_available_items(self):
+    async def test_posting_job_selects_newest_available_items(self):
         context = SimpleNamespace(application=SimpleNamespace())
         with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
             await post_next_art(context)
 
         post_batch.assert_awaited_once_with(context.application, newest_first=True)
 
-    async def test_publishes_latest_items_during_startup_before_hourly_schedule(self):
+    async def test_all_sources_share_one_ten_minute_posting_job(self):
         application = SimpleNamespace(
             job_queue=SimpleNamespace(run_repeating=Mock()),
             bot_data={"config": SimpleNamespace(yandere_enabled=True)},
@@ -480,13 +525,38 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot._post_art_batch", new_callable=AsyncMock) as post_batch:
             await post_on_startup(application)
 
-        self.assertEqual(application.job_queue.run_repeating.call_count, 2)
-        hourly_job, yandere_job = application.job_queue.run_repeating.call_args_list
-        self.assertEqual(hourly_job.kwargs["first"], 60 * 60)
-        self.assertEqual(yandere_job.kwargs["interval"], YANDERE_POLL_INTERVAL_SECONDS)
-        self.assertEqual(yandere_job.kwargs["first"], 0)
-        self.assertEqual(yandere_job.kwargs["name"], "yandere-art-every-10-minutes")
-        post_batch.assert_awaited_once_with(application, newest_first=True)
+        application.job_queue.run_repeating.assert_called_once()
+        job = application.job_queue.run_repeating.call_args
+        self.assertEqual(job.kwargs["interval"], POST_INTERVAL_SECONDS)
+        self.assertEqual(job.kwargs["interval"], 10 * 60)
+        self.assertEqual(job.kwargs["first"], 0)
+        self.assertEqual(job.kwargs["name"], "art-every-10-minutes")
+        post_batch.assert_not_awaited()
+
+    async def test_regular_posting_caps_total_candidates_at_ten(self):
+        config = SimpleNamespace(database_path=Path("bot.sqlite3"))
+        application = SimpleNamespace(bot_data={"config": config})
+        items = [
+            _item(
+                "feed", str(index), "Arknights art",
+                f"https://example.com/{index}.jpg",
+                f"https://example.com/{index}", "artist",
+                published=1000 - index,
+            )
+            for index in range(15)
+        ]
+        items = [item for item in items if item is not None]
+
+        with (
+            patch("bot._collect_candidates", new_callable=AsyncMock,
+                  return_value={"feed": items}),
+            patch("bot._load_sent_keys", return_value=set()),
+            patch("bot._publish_items", new_callable=AsyncMock) as publish,
+        ):
+            await _post_art_batch(application, newest_first=True)
+
+        publish.assert_awaited_once()
+        self.assertEqual(len(publish.await_args.args[1]), MAX_POSTS_PER_RUN)
 
     async def test_downloads_image_for_upload_instead_of_passing_remote_url(self):
         transport = httpx.MockTransport(
@@ -537,12 +607,14 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         config = SimpleNamespace(database_path=Path("bot.sqlite3"), channel="@channel")
         bot = SimpleNamespace(send_photo=AsyncMock())
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
-        upload = InputFile(b"image bytes", filename="art.jpg", attach=True)
+        upload = InputFile(_image_bytes(1), filename="art.png", attach=True)
 
         with (
             patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
             patch("bot._load_sent_keys", return_value=set()),
             patch("bot._load_sent_image_hashes", return_value=set()),
+            patch("bot._load_sent_perceptual_hashes", return_value=set()),
+            patch("bot._is_known_duplicate", return_value=False),
             patch("bot._choose_items", return_value=[first, second]),
             patch(
                 "bot._download_photo",
@@ -575,7 +647,7 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
         )
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
         photos = [
-            InputFile(f"image {index}".encode(), filename=f"{index}.jpg", attach=True)
+            InputFile(_image_bytes(index), filename=f"{index}.png", attach=True)
             for index in range(2)
         ]
 
@@ -583,6 +655,8 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
             patch("bot._collect_candidates", new_callable=AsyncMock, return_value={}),
             patch("bot._load_sent_keys", return_value=set()),
             patch("bot._load_sent_image_hashes", return_value=set()),
+            patch("bot._load_sent_perceptual_hashes", return_value=set()),
+            patch("bot._is_known_duplicate", return_value=False),
             patch("bot._choose_items", return_value=items),
             patch("bot._download_photo", new_callable=AsyncMock, side_effect=photos),
             patch("bot._record_sent_batch") as record_sent,
@@ -620,17 +694,67 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 send_media_group=AsyncMock(),
             )
             application = SimpleNamespace(bot_data={"config": config}, bot=bot)
-            photo = InputFile(b"same image data", filename="art.jpg", attach=True)
+            photo = InputFile(_image_bytes(5), filename="art.png", attach=True)
 
             with patch("bot._download_photo", new_callable=AsyncMock, return_value=photo):
+                await _publish_items(application, [first])
+                await _publish_items(application, [duplicate])
+                await _publish_items(application, [duplicate])
+
+            bot.send_photo.assert_awaited_once()
+            bot.send_media_group.assert_not_awaited()
+            self.assertIn(duplicate.key, _load_sent_keys(config.database_path))
+            self.assertEqual(len(_load_sent_image_hashes(config.database_path)), 1)
+            self.assertEqual(len(_load_sent_perceptual_hashes(config.database_path)), 1)
+
+    async def test_resized_recompressed_art_is_skipped_as_duplicate(self):
+        first = _item(
+            "yandere", "one", "Arknights art", "https://example.com/one.jpg",
+            "https://example.com/one", "artist",
+        )
+        duplicate = _item(
+            "safebooru", "two", "Arknights art", "https://example.com/two.jpg",
+            "https://example.com/two", "artist",
+        )
+        original_data = _image_bytes(9)
+        variant = Image.open(BytesIO(original_data)).resize((91, 91), Image.Resampling.LANCZOS)
+        variant_buffer = BytesIO()
+        variant.save(variant_buffer, format="JPEG", quality=78)
+        variant_data = variant_buffer.getvalue()
+        first_hash = _perceptual_hash(original_data)
+        variant_hash = _perceptual_hash(variant_data)
+        self.assertTrue(_is_perceptual_duplicate(variant_hash, {first_hash}))
+        self.assertFalse(
+            _is_perceptual_duplicate(_perceptual_hash(_image_bytes(23)), {first_hash})
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = SimpleNamespace(
+                database_path=Path(directory) / "bot.sqlite3",
+                channel="@channel",
+            )
+            bot = SimpleNamespace(
+                send_photo=AsyncMock(),
+                send_media_group=AsyncMock(),
+            )
+            application = SimpleNamespace(bot_data={"config": config}, bot=bot)
+            uploads = [
+                InputFile(original_data, filename="first.png", attach=True),
+                InputFile(variant_data, filename="copy.jpg", attach=True),
+            ]
+
+            with patch(
+                "bot._download_photo",
+                new_callable=AsyncMock,
+                side_effect=uploads,
+            ):
                 await _publish_items(application, [first])
                 await _publish_items(application, [duplicate])
 
             bot.send_photo.assert_awaited_once()
             bot.send_media_group.assert_not_awaited()
-            self.assertEqual(len(_load_sent_image_hashes(config.database_path)), 1)
 
-    async def test_yandere_monthly_batch_sends_all_results_in_albums_of_at_most_ten(self):
+    async def test_albums_are_grouped_in_batches_of_at_most_ten(self):
         items = [
             _item(
                 "yandere", str(index), "Arknights art",
@@ -640,34 +764,30 @@ class StartupSchedulingTests(unittest.IsolatedAsyncioTestCase):
             )
             for index in range(12)
         ]
-        config = SimpleNamespace(
-            database_path=Path("bot.sqlite3"),
-            channel="@channel",
-            yandere_enabled=True,
-        )
+        config = SimpleNamespace(database_path=Path("bot.sqlite3"), channel="@channel")
         bot = SimpleNamespace(send_photo=AsyncMock(), send_media_group=AsyncMock())
         application = SimpleNamespace(bot_data={"config": config}, bot=bot)
         sent_batches = []
 
-        def record_sent(_database_path, keys, _content_hashes):
+        def record_sent(_database_path, keys, _content_hashes, _perceptual_hashes):
             sent_batches.append(keys)
 
         with (
-            patch("bot._fetch_yandere_last_30_days", new_callable=AsyncMock, return_value=items),
             patch("bot._load_sent_keys", return_value=set()),
             patch("bot._load_sent_image_hashes", return_value=set()),
-            patch("bot._is_repost_permitted", return_value=True),
+            patch("bot._load_sent_perceptual_hashes", return_value=set()),
+            patch("bot._is_known_duplicate", return_value=False),
             patch(
                 "bot._download_photo",
                 new_callable=AsyncMock,
                 side_effect=[
-                    InputFile(f"{index}".encode(), filename=f"{index}.jpg", attach=True)
+                    InputFile(_image_bytes(index), filename=f"{index}.png", attach=True)
                     for index in range(12)
                 ],
             ),
             patch("bot._record_sent_batch", side_effect=record_sent),
         ):
-            await _post_yandere_month(application)
+            await _publish_items(application, items)
 
         self.assertEqual(bot.send_media_group.await_count, 2)
         album_sizes = [

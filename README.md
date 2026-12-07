@@ -1,24 +1,24 @@
 # ArkaArtTG
 
-Telegram bot that checks configured art sources immediately at startup.
-Safebooru and other configured sources are checked hourly. Yande.re is checked
-immediately and then every 10 minutes; each check looks through all pages for
-Arknights posts from the rolling last 30 days and sends every new, unsent match.
-Every new, unsent match from each source is sent; media groups contain at most
-10 images each. Previously published images are detected by their downloaded
-file content and skipped across sources; sent items and image fingerprints are
-tracked in SQLite.
+Telegram bot that checks all configured art sources every 10 minutes, starting
+immediately. It publishes at most 10 new images total per run, in media groups
+of up to 10. Yande.re searches all pages for Arknights posts from the rolling
+last 30 days, gradually publishing eligible new matches within the same cap.
+Exact copies and perceptually similar images (including resized/recompressed
+copies) are skipped across sources. Fingerprints are indexed and stored in
+SQLite. This applies to images fingerprinted after this version is deployed;
+older entries can only be matched by their existing source-post IDs.
 
 ## Supported sources
 
 - **Safebooru** — public DAPI; `safe` and `questionable` ratings are considered,
   swimwear is allowed, and `explicit` plus tags indicating nudity are filtered
   out. Artist attribution is included when the post provides an artist tag.
+  Character tags such as `amiya_(arknights)` are added as `#Amiya`.
   Its XML DAPI response is parsed directly, and results are sorted by newest post ID.
 - **Yande.re** — public JSON API; `safe` and `questionable` Arknights posts from
-  the last 30 days are paginated and checked every 10 minutes. Explicit ratings
-  and posts marked for nudity are filtered out. Some entries link to Pixiv, but
-  this is not direct Pixiv search.
+  the last 30 days are paginated every 10 minutes. Explicit ratings and posts
+  marked for nudity are filtered out. Character tags are added as hashtags.
 - **Reddit** — official Data API using OAuth app credentials; search is limited
   to the configured subreddits.
 - **Pinterest** — official API v5 pin search; requires an access token with
@@ -26,9 +26,6 @@ tracked in SQLite.
 - **X/Twitter** — official API v2 recent search; requires an API bearer token
   and only searches the last seven days.
 - **RSS/Atom** — optional URL configured by `ART_FEED_URL`.
-- **Pixiv** — direct search/scraping is not implemented. Use only a permitted
-  official feed via `ART_FEED_URL`; the bot does not use unofficial Pixiv APIs.
-
 API availability, scopes, quotas, and pricing depend on each platform's current
 developer terms. The bot makes no attempt to bypass access controls or limits.
 
@@ -99,7 +96,7 @@ Telegram's per-photo size limit where possible.
 
 If an API request fails, its error is logged and other enabled sources are
 still checked. If no new eligible item is found, the bot waits until the next
-hourly run.
+10-minute run.
 
 ## Tests
 

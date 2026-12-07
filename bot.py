@@ -2,12 +2,15 @@ import asyncio
 import calendar
 from contextlib import closing
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import random
 import re
 import sqlite3
+import statistics
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,17 +21,21 @@ from xml.etree import ElementTree
 
 import feedparser
 import httpx
+from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import TelegramError
 from telegram import InputFile, InputMediaPhoto
 from telegram.ext import Application, ContextTypes
 
 logger = logging.getLogger(__name__)
-POST_INTERVAL_SECONDS = 60 * 60
-YANDERE_POLL_INTERVAL_SECONDS = 10 * 60
+POST_INTERVAL_SECONDS = 10 * 60
 YANDERE_LOOKBACK_DAYS = 30
 YANDERE_PAGE_SIZE = 100
+MAX_POSTS_PER_RUN = 10
 MAX_MEDIA_GROUP_SIZE = 10
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+PHASH_SIZE = 32
+PHASH_LOW_FREQUENCIES = 8
+PHASH_MAX_DISTANCE = 5
 BLOCKED_CONTENT_TERMS = re.compile(
     r"\b(?:nsfw|explicit|hentai|porn|nude|nudity|naked|topless|bottomless|"
     r"no\s+clothes|unclothed|uncensored|nipples?|genitals?|penis|vagina|r18)\b",
@@ -140,7 +147,7 @@ class Config:
             reddit_client_secret=reddit_client_secret,
             reddit_subreddits=reddit_subreddits,
             reddit_user_agent=os.environ.get(
-                "REDDIT_USER_AGENT", "ArkaArtTG/1.0 (hourly art channel bot)"
+                "REDDIT_USER_AGENT", "ArkaArtTG/1.0 (art channel bot)"
             ).strip(),
             pinterest_access_token=pinterest_access_token,
             x_bearer_token=x_bearer_token,
@@ -157,6 +164,7 @@ class FeedItem:
     creator: str
     nsfw: bool
     published: float
+    character_tags: tuple[str, ...] = ()
 
 
 def _is_http_url(value: str) -> bool:
@@ -175,6 +183,7 @@ def _item(
     nsfw: bool = False,
     searchable_text: str = "",
     published: float = 0.0,
+    character_tags: tuple[str, ...] = (),
 ) -> FeedItem | None:
     title = title.strip()
     creator = creator.strip().lstrip("@")
@@ -189,8 +198,29 @@ def _item(
     unique_id = item_id.strip() or source_url
     key = hashlib.sha256(f"{source}:{unique_id}".encode("utf-8")).hexdigest()
     return FeedItem(
-        key, source, title or "Arknights art", image_url, source_url, creator, False, published
+        key,
+        source,
+        title or "Arknights art",
+        image_url,
+        source_url,
+        creator,
+        False,
+        published,
+        character_tags,
     )
+
+
+def _character_hashtags(tags: str) -> tuple[str, ...]:
+    characters = []
+    for tag in tags.split():
+        match = re.fullmatch(r"(.+?)_\(arknights\)", tag, re.IGNORECASE)
+        if not match:
+            continue
+        name = re.sub(r"[^A-Za-z0-9]+", " ", match.group(1)).strip()
+        hashtag = "".join(part.capitalize() for part in name.split())
+        if hashtag and hashtag.casefold() not in {value.casefold() for value in characters}:
+            characters.append(hashtag)
+    return tuple(characters)
 
 
 def _published_timestamp(value: Any) -> float:
@@ -268,6 +298,7 @@ def _feed_item(entry: feedparser.FeedParserDict) -> FeedItem | None:
         published=_published_timestamp(
             entry.get("published_parsed") or entry.get("updated_parsed")
         ),
+        character_tags=_character_hashtags(tags),
     )
 
 
@@ -294,6 +325,7 @@ def _booru_item(post: dict[str, Any]) -> FeedItem | None:
         creator,
         searchable_text=tags,
         published=_published_timestamp(post.get("created_at")),
+        character_tags=_character_hashtags(tags),
     )
 
 
@@ -344,6 +376,7 @@ def _yandere_item(post: dict[str, Any]) -> FeedItem | None:
         creator,
         searchable_text=tags,
         published=_published_timestamp(post.get("created_at")),
+        character_tags=_character_hashtags(tags),
     )
 
 
@@ -589,6 +622,8 @@ async def _collect_candidates(config: Config) -> dict[str, list[FeedItem]]:
             tasks["feed"] = _fetch_feed(client, config.feed_url)
         if config.safebooru_enabled:
             tasks["safebooru"] = _fetch_safebooru(client)
+        if config.yandere_enabled:
+            tasks["yandere"] = _fetch_yandere_last_30_days(client)
         if config.reddit_subreddits:
             tasks["reddit"] = _fetch_reddit(client, config)
         if config.pinterest_access_token:
@@ -627,12 +662,98 @@ def _load_sent_image_hashes(database_path: Path) -> set[str]:
         return {row[0] for row in connection.execute("SELECT content_hash FROM sent_images")}
 
 
+def _load_sent_perceptual_hashes(database_path: Path) -> set[int]:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_image_phashes "
+            "(perceptual_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        return {
+            int(row[0], 16)
+            for row in connection.execute("SELECT perceptual_hash FROM sent_image_phashes")
+        }
+
+
+def _perceptual_hash_buckets(perceptual_hash: int) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (index, (perceptual_hash >> (index * 8)) & 0xFF)
+        for index in range(8)
+    )
+
+
+def _is_known_duplicate(
+    database_path: Path,
+    content_hash: str,
+    perceptual_hash: int,
+) -> bool:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_images "
+            "(content_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_image_phashes "
+            "(perceptual_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_image_phash_buckets "
+            "(bucket_index INTEGER NOT NULL, bucket_value INTEGER NOT NULL, "
+            "perceptual_hash TEXT NOT NULL, PRIMARY KEY "
+            "(bucket_index, bucket_value, perceptual_hash))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS sent_image_phash_lookup "
+            "ON sent_image_phash_buckets (bucket_index, bucket_value)"
+        )
+        if connection.execute(
+            "SELECT 1 FROM sent_images WHERE content_hash = ? LIMIT 1",
+            (content_hash,),
+        ).fetchone():
+            return True
+
+        buckets = _perceptual_hash_buckets(perceptual_hash)
+        clauses = " OR ".join(
+            "(bucket_index = ? AND bucket_value = ?)" for _ in buckets
+        )
+        rows = connection.execute(
+            "SELECT DISTINCT perceptual_hash FROM sent_image_phash_buckets WHERE " + clauses,
+            tuple(value for bucket in buckets for value in bucket),
+        )
+        return any(
+            (perceptual_hash ^ int(row[0], 16)).bit_count() <= PHASH_MAX_DISTANCE
+            for row in rows
+        )
+
+
 def _record_sent_batch(
     database_path: Path,
     keys: list[str],
     content_hashes: list[str],
+    perceptual_hashes: list[int],
 ) -> None:
     with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_items "
+            "(item_key TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_images "
+            "(content_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_image_phashes "
+            "(perceptual_hash TEXT PRIMARY KEY, sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS sent_image_phash_buckets "
+            "(bucket_index INTEGER NOT NULL, bucket_value INTEGER NOT NULL, "
+            "perceptual_hash TEXT NOT NULL, PRIMARY KEY "
+            "(bucket_index, bucket_value, perceptual_hash))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS sent_image_phash_lookup "
+            "ON sent_image_phash_buckets (bucket_index, bucket_value)"
+        )
         connection.executemany(
             "INSERT OR IGNORE INTO sent_items (item_key) VALUES (?)",
             ((key,) for key in keys),
@@ -641,11 +762,80 @@ def _record_sent_batch(
             "INSERT OR IGNORE INTO sent_images (content_hash) VALUES (?)",
             ((content_hash,) for content_hash in content_hashes),
         )
+        connection.executemany(
+            "INSERT OR IGNORE INTO sent_image_phashes (perceptual_hash) VALUES (?)",
+            ((f"{perceptual_hash:016x}",) for perceptual_hash in perceptual_hashes),
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO sent_image_phash_buckets "
+            "(bucket_index, bucket_value, perceptual_hash) VALUES (?, ?, ?)",
+            (
+                (index, value, f"{perceptual_hash:016x}")
+                for perceptual_hash in perceptual_hashes
+                for index, value in _perceptual_hash_buckets(perceptual_hash)
+            ),
+        )
+
+
+def _perceptual_hash(image_data: bytes) -> int:
+    try:
+        with Image.open(io.BytesIO(image_data)) as image:
+            image = ImageOps.exif_transpose(image)
+            if "A" in image.getbands():
+                background = Image.new("RGBA", image.size, (255, 255, 255, 255))
+                background.alpha_composite(image.convert("RGBA"))
+                image = background
+            pixels = list(
+                image.convert("L").resize(
+                    (PHASH_SIZE, PHASH_SIZE),
+                    Image.Resampling.LANCZOS,
+                ).getdata()
+            )
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+        raise ValueError("Downloaded image could not be decoded") from error
+
+    basis = [
+        [
+            math.cos((2 * position + 1) * frequency * math.pi / (2 * PHASH_SIZE))
+            for position in range(PHASH_SIZE)
+        ]
+        for frequency in range(PHASH_LOW_FREQUENCIES)
+    ]
+    coefficients = []
+    for vertical in range(PHASH_LOW_FREQUENCIES):
+        for horizontal in range(PHASH_LOW_FREQUENCIES):
+            if horizontal == 0 and vertical == 0:
+                continue
+            coefficients.append(
+                sum(
+                    pixels[y * PHASH_SIZE + x] * basis[horizontal][x] * basis[vertical][y]
+                    for y in range(PHASH_SIZE)
+                    for x in range(PHASH_SIZE)
+                )
+            )
+
+    median = statistics.median(coefficients)
+    return sum(
+        (coefficient >= median) << index
+        for index, coefficient in enumerate(coefficients)
+    )
+
+
+def _is_perceptual_duplicate(perceptual_hash: int, known_hashes: set[int]) -> bool:
+    return any(
+        (perceptual_hash ^ known_hash).bit_count() <= PHASH_MAX_DISTANCE
+        for known_hash in known_hashes
+    )
 
 
 def _caption(item: FeedItem) -> str:
     attribution = f"\nArtist: {item.creator}" if item.creator else ""
-    caption = f"{item.title}{attribution}\nSource: {item.source_url}"
+    characters = (
+        f"\n{' '.join(f'#{tag}' for tag in item.character_tags)}"
+        if item.character_tags
+        else ""
+    )
+    caption = f"{item.title}{attribution}{characters}\nSource: {item.source_url}"
     return caption[:1024]
 
 
@@ -701,6 +891,7 @@ def _choose_item(
 def _choose_items(
     candidates: dict[str, list[FeedItem]],
     sent: set[str],
+    limit: int = MAX_POSTS_PER_RUN,
     newest_first: bool = False,
 ) -> list[FeedItem]:
     if newest_first:
@@ -710,11 +901,11 @@ def _choose_items(
             for item in items
             if item.key not in sent
         ]
-        return sorted(unsent_items, key=lambda item: item.published, reverse=True)
+        return sorted(unsent_items, key=lambda item: item.published, reverse=True)[:limit]
 
     selected = []
     selected_keys = set(sent)
-    while True:
+    while len(selected) < limit:
         item = _choose_item(candidates, selected_keys)
         if item is None:
             break
@@ -740,10 +931,9 @@ async def _publish_items(application: Application, items: list[FeedItem]) -> Non
     publish_lock = application.bot_data.setdefault("_publish_lock", asyncio.Lock())
     async with publish_lock:
         sent_keys = await asyncio.to_thread(_load_sent_keys, config.database_path)
-        seen_hashes = await asyncio.to_thread(
-            _load_sent_image_hashes, config.database_path
-        )
         pending = [item for item in items if item.key not in sent_keys]
+        seen_hashes = set()
+        seen_perceptual_hashes = set()
         async with httpx.AsyncClient(
             timeout=25,
             headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
@@ -753,9 +943,13 @@ async def _publish_items(application: Application, items: list[FeedItem]) -> Non
                 batch = pending[offset:offset + MAX_MEDIA_GROUP_SIZE]
                 uploaded_items = []
                 batch_hashes = set()
+                batch_perceptual_hashes = set()
+                duplicate_keys = []
                 for item in batch:
                     try:
                         photo = await _download_photo(image_client, item.image_url)
+                        content_hash = hashlib.sha256(photo.input_file_content).hexdigest()
+                        perceptual_hash = _perceptual_hash(photo.input_file_content)
                     except (httpx.HTTPError, ValueError) as error:
                         logger.warning(
                             "Could not download item from %s (%s); skipping: %s",
@@ -764,24 +958,54 @@ async def _publish_items(application: Application, items: list[FeedItem]) -> Non
                             error,
                         )
                         continue
-                    content_hash = hashlib.sha256(photo.input_file_content).hexdigest()
-                    if content_hash in seen_hashes or content_hash in batch_hashes:
+                    duplicate_in_batch = (
+                        content_hash in batch_hashes
+                        or _is_perceptual_duplicate(
+                            perceptual_hash, batch_perceptual_hashes
+                        )
+                    )
+                    duplicate_in_run = (
+                        content_hash in seen_hashes
+                        or _is_perceptual_duplicate(
+                            perceptual_hash, seen_perceptual_hashes
+                        )
+                    )
+                    if (
+                        duplicate_in_batch
+                        or duplicate_in_run
+                        or await asyncio.to_thread(
+                            _is_known_duplicate,
+                            config.database_path,
+                            content_hash,
+                            perceptual_hash,
+                        )
+                    ):
                         logger.info(
-                            "Skipping duplicate image from %s (%s)",
+                            "Skipping duplicate or near-duplicate image from %s (%s)",
                             item.source,
                             item.key,
                         )
+                        duplicate_keys.append(item.key)
                         continue
                     batch_hashes.add(content_hash)
-                    seen_hashes.add(content_hash)
-                    uploaded_items.append((item, photo, content_hash))
+                    batch_perceptual_hashes.add(perceptual_hash)
+                    uploaded_items.append((item, photo, content_hash, perceptual_hash))
 
+                if duplicate_keys:
+                    await asyncio.to_thread(
+                        _record_sent_batch,
+                        config.database_path,
+                        duplicate_keys,
+                        [],
+                        [],
+                    )
+                    sent_keys.update(duplicate_keys)
                 if not uploaded_items:
                     continue
 
                 try:
                     if len(uploaded_items) == 1:
-                        item, photo, _ = uploaded_items[0]
+                        item, photo, _, _ = uploaded_items[0]
                         await application.bot.send_photo(
                             chat_id=config.channel,
                             photo=photo,
@@ -790,7 +1014,7 @@ async def _publish_items(application: Application, items: list[FeedItem]) -> Non
                     else:
                         media = [
                             InputMediaPhoto(media=photo, caption=_caption(item))
-                            for item, photo, _ in uploaded_items
+                            for item, photo, _, _ in uploaded_items
                         ]
                         await application.bot.send_media_group(
                             chat_id=config.channel,
@@ -803,82 +1027,42 @@ async def _publish_items(application: Application, items: list[FeedItem]) -> Non
                     )
                     continue
 
-                item_keys = [item.key for item, _, _ in uploaded_items]
-                content_hashes = [content_hash for _, _, content_hash in uploaded_items]
+                item_keys = [item.key for item, _, _, _ in uploaded_items]
+                content_hashes = [
+                    content_hash for _, _, content_hash, _ in uploaded_items
+                ]
+                perceptual_hashes = [
+                    perceptual_hash
+                    for _, _, _, perceptual_hash in uploaded_items
+                ]
                 await asyncio.to_thread(
                     _record_sent_batch,
                     config.database_path,
                     item_keys,
                     content_hashes,
+                    perceptual_hashes,
                 )
                 sent_keys.update(item_keys)
-                for item, _, _ in uploaded_items:
+                seen_hashes.update(content_hashes)
+                seen_perceptual_hashes.update(perceptual_hashes)
+                for item, _, _, _ in uploaded_items:
                     logger.info("Published an item from %s (%s)", item.source, item.key)
-
-
-async def _post_yandere_month(application: Application) -> None:
-    config: Config = application.bot_data["config"]
-    if not config.yandere_enabled:
-        return
-
-    try:
-        async with httpx.AsyncClient(
-            timeout=25,
-            headers={"User-Agent": "ArkaArtTG/1.0 (authorized art feed publisher)"},
-            follow_redirects=True,
-        ) as client:
-            candidates = await _fetch_yandere_last_30_days(client)
-    except (httpx.HTTPError, ValueError) as error:
-        logger.error("Could not fetch Yande.re posts from the last 30 days: %s", error)
-        return
-
-    candidates = [
-        item for item in candidates
-        if _is_repost_permitted(item, config)
-    ]
-    sent = await asyncio.to_thread(_load_sent_keys, config.database_path)
-    new_items = _choose_items(
-        {"yandere": candidates},
-        sent,
-        newest_first=True,
-    )
-    if not new_items:
-        logger.info("No new permitted Yande.re art from the last 30 days")
-        return
-
-    logger.info("Publishing %s new Yande.re posts from the last 30 days", len(new_items))
-    await _publish_items(application, new_items)
 
 
 async def post_next_art(context: ContextTypes.DEFAULT_TYPE) -> None:
     await _post_art_batch(context.application, newest_first=True)
 
 
-async def post_yandere_art(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _post_yandere_month(context.application)
-
-
 async def post_on_startup(application: Application) -> None:
     application.job_queue.run_repeating(
         post_next_art,
         interval=POST_INTERVAL_SECONDS,
-        first=POST_INTERVAL_SECONDS,
-        name="hourly-art-post",
+        first=0,
+        job_kwargs={"max_instances": 1, "coalesce": True},
+        name="art-every-10-minutes",
     )
-    if application.bot_data["config"].yandere_enabled:
-        application.job_queue.run_repeating(
-            post_yandere_art,
-            interval=YANDERE_POLL_INTERVAL_SECONDS,
-            first=0,
-            job_kwargs={"max_instances": 1, "coalesce": True},
-            name="yandere-art-every-10-minutes",
-        )
     logger.info("Posting latest available art immediately")
-    try:
-        await _post_art_batch(application, newest_first=True)
-    except TelegramError:
-        logger.exception("Could not publish startup art; hourly posting will continue")
-    logger.info("Hourly art posting scheduled")
+    logger.info("Art posting scheduled every 10 minutes (up to 10 images per run)")
 
 
 def main() -> None:
